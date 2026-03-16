@@ -1,0 +1,105 @@
+{
+  "examples": [
+    {
+      "name": "paper-core-logged-assignment",
+      "description": "Paper-core irreversible overwrite that requires value_log",
+      "init": {},
+      "paper_core": true
+    },
+    {
+      "name": "paper-core-reversible-update",
+      "description": "Paper-core additive update with a local inverse",
+      "init": {},
+      "paper_core": true
+    },
+    {
+      "name": "paper-core-if-branch",
+      "description": "Paper-core if/else branch history through branch_log",
+      "init": {},
+      "paper_core": true
+    },
+    {
+      "name": "paper-core-while-loop",
+      "description": "Paper-core while loop iteration count through loop_log",
+      "init": {},
+      "paper_core": true
+    },
+    {
+      "name": "paper-core-nested-while",
+      "description": "Paper-core nested while loops with explicit loop history",
+      "init": {},
+      "paper_core": true
+    },
+    {
+      "name": "paper-core-if-in-while",
+      "description": "Paper-core if inside while using branch_log and loop_log",
+      "init": {},
+      "paper_core": true
+    },
+    {
+      "name": "logged-assignment",
+      "description": "Irreversible overwrite that requires value_log",
+      "init": {}
+    },
+    {
+      "name": "reversible-update",
+      "description": "Additive and subtractive updates with local inverses",
+      "init": {}
+    },
+    {
+      "name": "if-branch",
+      "description": "If/else branch history through branch_log",
+      "init": {}
+    },
+    {
+      "name": "while-loop",
+      "description": "While loop iteration count through loop_log",
+      "init": {}
+    },
+    {
+      "name": "do-while",
+      "description": "Do-while normalization into body plus while",
+      "init": {}
+    },
+    {
+      "name": "for-loop",
+      "description": "For-loop normalization into init plus while",
+      "init": {}
+    },
+    {
+      "name": "shadow-block",
+      "description": "Block-local shadowing via alpha-renaming",
+      "init": {}
+    },
+    {
+      "name": "global-initializer",
+      "description": "File-scope constant-expression global initialization",
+      "init": {}
+    },
+    {
+      "name": "prefix-rhs",
+      "description": "Prefix increment normalized out of assignment RHS",
+      "init": {}
+    },
+    {
+      "name": "prefix-if-condition",
+      "description": "Prefix increment normalized out of if condition",
+      "init": {}
+    },
+    {
+      "name": "prefix-while-condition",
+      "description": "Prefix increment normalized out of while condition",
+      "init": {}
+    },
+    {
+      "name": "prefix-do-while-condition",
+      "description": "Prefix increment normalized out of do-while condition",
+      "init": {}
+    },
+    {
+      "name": "prefix-for-condition",
+      "description": "Prefix increment normalized out of for condition",
+      "init": {}
+    }
+  ]
+}

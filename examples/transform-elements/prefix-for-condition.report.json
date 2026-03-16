@@ -1,0 +1,90 @@
+{
+  "program_name": "step",
+  "summary": {
+    "variable_count": 2,
+    "assignment_count": 5,
+    "reversible_assignment_count": 4,
+    "logged_assignment_count": 1,
+    "branch_site_count": 0,
+    "loop_site_count": 1
+  },
+  "variables": [
+    {
+      "internal_name": "i",
+      "source_name": "i",
+      "role": "local",
+      "initial_value": null,
+      "coord": ":2:9",
+      "alpha_renamed": false
+    },
+    {
+      "internal_name": "x",
+      "source_name": "x",
+      "role": "local",
+      "initial_value": null,
+      "coord": ":3:9",
+      "alpha_renamed": false
+    }
+  ],
+  "assignments": [
+    {
+      "target": "i",
+      "target_source_name": "i",
+      "coord": ":4:10",
+      "statement": "i := 0",
+      "classification": "logged_assignment",
+      "history": "value_log",
+      "reason": "plain overwrites discard the previous target value, so reverse code must restore it from value_log",
+      "mode": "set"
+    },
+    {
+      "target": "x",
+      "target_source_name": "x",
+      "coord": ":4:19",
+      "statement": "x += 1",
+      "classification": "reversible_update",
+      "history": "none",
+      "reason": "additive update has a local inverse, so reverse code subtracts the same delta",
+      "mode": "update_add"
+    },
+    {
+      "target": "x",
+      "target_source_name": "x",
+      "coord": ":5:9",
+      "statement": "x += i",
+      "classification": "reversible_update",
+      "history": "none",
+      "reason": "additive update has a local inverse, so reverse code subtracts the same delta",
+      "mode": "update_add"
+    },
+    {
+      "target": "i",
+      "target_source_name": "i",
+      "coord": ":4:26",
+      "statement": "i += 1",
+      "classification": "reversible_update",
+      "history": "none",
+      "reason": "additive update has a local inverse, so reverse code subtracts the same delta",
+      "mode": "update_add"
+    },
+    {
+      "target": "x",
+      "target_source_name": "x",
+      "coord": ":4:19",
+      "statement": "x += 1",
+      "classification": "reversible_update",
+      "history": "none",
+      "reason": "additive update has a local inverse, so reverse code subtracts the same delta",
+      "mode": "update_add"
+    }
+  ],
+  "control_sites": [
+    {
+      "kind": "while",
+      "coord": null,
+      "condition": "(x < 4)",
+      "history": "loop_log",
+      "detail": "record the completed iteration count after the loop exits"
+    }
+  ]
+}

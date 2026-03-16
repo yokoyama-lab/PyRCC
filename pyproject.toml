@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyrcc"
+version = "0.1.0"
+description = "Reverse C Compiler in Python"
+requires-python = ">=3.11"
+
+[project.scripts]
+pyrcc = "rcc.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

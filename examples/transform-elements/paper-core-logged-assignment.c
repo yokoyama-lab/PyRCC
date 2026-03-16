@@ -1,0 +1,6 @@
+void step(void) {
+    int x;
+    int y;
+    x = 1;
+    y = x + 2;
+}

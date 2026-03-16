@@ -1,0 +1,70 @@
+{
+  "program_name": "step",
+  "summary": {
+    "variable_count": 2,
+    "assignment_count": 3,
+    "reversible_assignment_count": 2,
+    "logged_assignment_count": 1,
+    "branch_site_count": 1,
+    "loop_site_count": 0
+  },
+  "variables": [
+    {
+      "internal_name": "x",
+      "source_name": "x",
+      "role": "local",
+      "initial_value": null,
+      "coord": ":2:9",
+      "alpha_renamed": false
+    },
+    {
+      "internal_name": "y",
+      "source_name": "y",
+      "role": "local",
+      "initial_value": null,
+      "coord": ":3:9",
+      "alpha_renamed": false
+    }
+  ],
+  "assignments": [
+    {
+      "target": "y",
+      "target_source_name": "y",
+      "coord": ":4:5",
+      "statement": "y := 2",
+      "classification": "logged_assignment",
+      "history": "value_log",
+      "reason": "plain overwrites discard the previous target value, so reverse code must restore it from value_log",
+      "mode": "set"
+    },
+    {
+      "target": "x",
+      "target_source_name": "x",
+      "coord": ":5:11",
+      "statement": "x += 1",
+      "classification": "reversible_update",
+      "history": "none",
+      "reason": "additive update has a local inverse, so reverse code subtracts the same delta",
+      "mode": "update_add"
+    },
+    {
+      "target": "y",
+      "target_source_name": "y",
+      "coord": ":6:9",
+      "statement": "y += x",
+      "classification": "reversible_update",
+      "history": "none",
+      "reason": "additive update has a local inverse, so reverse code subtracts the same delta",
+      "mode": "update_add"
+    }
+  ],
+  "control_sites": [
+    {
+      "kind": "if",
+      "coord": ":5:5",
+      "condition": "((x != 0) && (y != 0))",
+      "history": "branch_log",
+      "detail": "record the chosen branch after the selected branch body finishes"
+    }
+  ]
+}

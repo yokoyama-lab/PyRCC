@@ -1,0 +1,52 @@
+{
+  "program_name": "step",
+  "summary": {
+    "variable_count": 1,
+    "assignment_count": 2,
+    "reversible_assignment_count": 2,
+    "logged_assignment_count": 0,
+    "branch_site_count": 0,
+    "loop_site_count": 1
+  },
+  "variables": [
+    {
+      "internal_name": "x",
+      "source_name": "x",
+      "role": "local",
+      "initial_value": null,
+      "coord": ":2:9",
+      "alpha_renamed": false
+    }
+  ],
+  "assignments": [
+    {
+      "target": "x",
+      "target_source_name": "x",
+      "coord": ":4:9",
+      "statement": "x += 1",
+      "classification": "reversible_update",
+      "history": "none",
+      "reason": "additive update has a local inverse, so reverse code subtracts the same delta",
+      "mode": "update_add"
+    },
+    {
+      "target": "x",
+      "target_source_name": "x",
+      "coord": ":4:9",
+      "statement": "x += 1",
+      "classification": "reversible_update",
+      "history": "none",
+      "reason": "additive update has a local inverse, so reverse code subtracts the same delta",
+      "mode": "update_add"
+    }
+  ],
+  "control_sites": [
+    {
+      "kind": "while",
+      "coord": ":3:5",
+      "condition": "(x < 3)",
+      "history": "loop_log",
+      "detail": "record the completed iteration count after the loop exits"
+    }
+  ]
+}

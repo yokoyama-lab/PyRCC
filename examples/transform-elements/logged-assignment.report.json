@@ -1,0 +1,42 @@
+{
+  "program_name": "step",
+  "summary": {
+    "variable_count": 2,
+    "assignment_count": 1,
+    "reversible_assignment_count": 0,
+    "logged_assignment_count": 1,
+    "branch_site_count": 0,
+    "loop_site_count": 0
+  },
+  "variables": [
+    {
+      "internal_name": "x",
+      "source_name": "x",
+      "role": "local",
+      "initial_value": null,
+      "coord": ":2:9",
+      "alpha_renamed": false
+    },
+    {
+      "internal_name": "y",
+      "source_name": "y",
+      "role": "local",
+      "initial_value": null,
+      "coord": ":3:9",
+      "alpha_renamed": false
+    }
+  ],
+  "assignments": [
+    {
+      "target": "y",
+      "target_source_name": "y",
+      "coord": ":4:5",
+      "statement": "y := (x + 2)",
+      "classification": "logged_assignment",
+      "history": "value_log",
+      "reason": "plain overwrites discard the previous target value, so reverse code must restore it from value_log",
+      "mode": "set"
+    }
+  ],
+  "control_sites": []
+}
