@@ -22,7 +22,14 @@ class VariableRole(str, Enum):
 class ScalarType(str, Enum):
     INT = "int"
     UNSIGNED_INT = "unsigned_int"
+    UNSIGNED_CHAR = "unsigned_char"
+    UNSIGNED_SHORT = "unsigned_short"
+    UNSIGNED_LONG = "unsigned_long"
     FLOAT = "float"
+    DOUBLE = "double"
+    CHAR = "char"
+    SHORT = "short"
+    LONG = "long"
 
 
 @dataclass(frozen=True)
@@ -43,6 +50,18 @@ class Expr:
 @dataclass(frozen=True)
 class Var(Expr):
     name: str
+
+
+@dataclass(frozen=True)
+class ArrayRead(Expr):
+    array_name: str
+    index: Expr
+
+
+@dataclass(frozen=True)
+class HeapRead(Expr):
+    heap_name: str
+    index: Expr
 
 
 @dataclass(frozen=True)
@@ -101,6 +120,45 @@ class Assign(Stmt):
 
 
 @dataclass(frozen=True)
+class ArrayDecl(Stmt):
+    name: str
+    size: Expr
+    scalar_type: ScalarType = ScalarType.INT
+    coord: str | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class ArrayAssign(Stmt):
+    array_name: str
+    index: Expr
+    value: Expr
+    mode: AssignMode = AssignMode.SET
+    coord: str | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class HeapAlloc(Stmt):
+    heap_name: str
+    size: Expr
+    coord: str | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class HeapWrite(Stmt):
+    heap_name: str
+    index: Expr
+    value: Expr
+    mode: AssignMode = AssignMode.SET
+    coord: str | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class HeapFree(Stmt):
+    heap_name: str
+    coord: str | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
 class If(Stmt):
     condition: Expr
     then_block: Block
@@ -134,13 +192,44 @@ class PutsString(Stmt):
 
 
 @dataclass(frozen=True)
+class Require(Stmt):
+    condition: Expr
+    message: str
+    coord: str | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
 class SaveValue(Stmt):
     target: str
 
 
 @dataclass(frozen=True)
+class SaveArrayValue(Stmt):
+    array_name: str
+    index: Expr
+
+
+@dataclass(frozen=True)
+class SaveHeapValue(Stmt):
+    heap_name: str
+    index: Expr
+
+
+@dataclass(frozen=True)
 class RestoreValue(Stmt):
     target: str
+
+
+@dataclass(frozen=True)
+class RestoreArrayValue(Stmt):
+    array_name: str
+    index: Expr
+
+
+@dataclass(frozen=True)
+class RestoreHeapValue(Stmt):
+    heap_name: str
+    index: Expr
 
 
 @dataclass(frozen=True)

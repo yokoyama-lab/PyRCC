@@ -74,7 +74,7 @@ def verify_program(
 
     try:
         for trial_index in range(1, trials + 1):
-            initial_state = _generate_initial_state(program, rng, init_min, init_max)
+            initial_state = generate_initial_state(program, rng, init_min, init_max)
             original_result = execute_program(program, initial_state=initial_state)
             forward_result = execute_program(forward, initial_state=initial_state)
             expected_forward_state = _project_state(original_result.state, program.variables)
@@ -95,7 +95,7 @@ def verify_program(
 
             reverse_result = execute_program(
                 reverse,
-                initial_state=forward_result.state,
+                initial_state={name: forward_result.state[name] for name in reverse.state_variables if name in forward_result.state},
                 history=forward_result.history,
             )
             actual_reverse_state = _project_state(reverse_result.state, program.variables)
@@ -386,7 +386,7 @@ def _run_driver(
     }
 
 
-def _generate_initial_state(
+def generate_initial_state(
     program: Program,
     rng: random.Random,
     init_min: int,
@@ -429,7 +429,7 @@ def _parse_state_line(
     state: dict[str, int | float] = {}
     for item, name in zip(pieces[1:], variable_names, strict=True):
         name, raw_value = item.split("=", 1)
-        if variable_types[name] is ScalarType.FLOAT:
+        if variable_types[name] in {ScalarType.FLOAT, ScalarType.DOUBLE}:
             state[name] = float(raw_value)
         else:
             state[name] = int(raw_value)
@@ -457,7 +457,7 @@ def _render_state_printf(
     format_tail = " ".join(
         f"{name}={_render_printf_spec(variable_types[name])}" for name in variables
     )
-    arguments = ", ".join(f"st.{name}" for name in variables)
+    arguments = ", ".join(_render_printf_arg(name, variable_types[name]) for name in variables)
     return (
         f'    printf("{label} {format_tail} | value=%zu branch=%zu loop=%zu\\n", '
         f"{arguments}, hist.value_log.size, hist.branch_log.size, hist.loop_log.size);"
@@ -467,21 +467,47 @@ def _render_state_printf(
 def _render_arg_parse_line(name: str, scalar_type: ScalarType, index: int) -> str:
     if scalar_type is ScalarType.INT:
         return f"    st.{name} = (int)strtol(argv[{index}], NULL, 10);"
+    if scalar_type is ScalarType.CHAR:
+        return f"    st.{name} = (char)strtol(argv[{index}], NULL, 10);"
+    if scalar_type is ScalarType.SHORT:
+        return f"    st.{name} = (short)strtol(argv[{index}], NULL, 10);"
+    if scalar_type is ScalarType.LONG:
+        return f"    st.{name} = (long)strtol(argv[{index}], NULL, 10);"
     if scalar_type is ScalarType.UNSIGNED_INT:
         return f"    st.{name} = (unsigned int)strtoul(argv[{index}], NULL, 10);"
+    if scalar_type is ScalarType.UNSIGNED_CHAR:
+        return f"    st.{name} = (unsigned char)strtoul(argv[{index}], NULL, 10);"
+    if scalar_type is ScalarType.UNSIGNED_SHORT:
+        return f"    st.{name} = (unsigned short)strtoul(argv[{index}], NULL, 10);"
+    if scalar_type is ScalarType.UNSIGNED_LONG:
+        return f"    st.{name} = (unsigned long)strtoul(argv[{index}], NULL, 10);"
     if scalar_type is ScalarType.FLOAT:
         return f"    st.{name} = strtof(argv[{index}], NULL);"
+    if scalar_type is ScalarType.DOUBLE:
+        return f"    st.{name} = strtod(argv[{index}], NULL);"
     raise AssertionError(f"unexpected scalar type: {scalar_type}")
 
 
 def _render_printf_spec(scalar_type: ScalarType) -> str:
-    if scalar_type is ScalarType.INT:
+    if scalar_type in {ScalarType.INT, ScalarType.CHAR, ScalarType.SHORT}:
         return "%d"
+    if scalar_type is ScalarType.LONG:
+        return "%ld"
     if scalar_type is ScalarType.UNSIGNED_INT:
         return "%u"
-    if scalar_type is ScalarType.FLOAT:
+    if scalar_type in {ScalarType.UNSIGNED_CHAR, ScalarType.UNSIGNED_SHORT}:
+        return "%u"
+    if scalar_type is ScalarType.UNSIGNED_LONG:
+        return "%lu"
+    if scalar_type in {ScalarType.FLOAT, ScalarType.DOUBLE}:
         return "%.9g"
     raise AssertionError(f"unexpected scalar type: {scalar_type}")
+
+
+def _render_printf_arg(name: str, scalar_type: ScalarType) -> str:
+    if scalar_type in {ScalarType.UNSIGNED_CHAR, ScalarType.UNSIGNED_SHORT}:
+        return f"(unsigned int)st.{name}"
+    return f"st.{name}"
 
 
 def _raise_verification_failure(

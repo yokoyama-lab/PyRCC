@@ -1,7 +1,7 @@
 import pytest
 
 from rcc import UnsupportedSyntaxError, ValidationError, parse_program
-from rcc.ir import Assign, AssignMode, BinOp, Block, Compare, If, IntConst, PrintInt, PutChar, PutsString, ScalarType, TernaryOp, UnaryOp, Var, VariableRole, While
+from rcc.ir import ArrayAssign, ArrayDecl, ArrayRead, Assign, AssignMode, BinOp, Block, Compare, If, IntConst, PrintInt, PutChar, PutsString, Require, ScalarType, TernaryOp, UnaryOp, Var, VariableRole, While
 
 
 def test_parse_and_classify_simple_program():
@@ -236,16 +236,276 @@ def test_parse_unsigned_int_literal_suffix():
     assert second == Assign(target="x", value=IntConst(4), mode=AssignMode.UPDATE_ADD)
 
 
-def test_reject_unsigned_long_literal_suffix():
-    with pytest.raises(UnsupportedSyntaxError, match="unsupported unsigned integer constant: 5UL"):
+def test_reject_unsigned_long_long_literal_suffix():
+    with pytest.raises(UnsupportedSyntaxError, match="unsupported unsigned integer constant: 5ULL"):
         parse_program(
             """
             void step(void) {
-                unsigned int x;
-                x = 5UL;
+                unsigned long x;
+                x = 5ULL;
             }
             """
         )
+
+
+def test_parse_unsigned_char_short_long_types():
+    program = parse_program(
+        """
+        struct Pair { unsigned char c; unsigned short s; unsigned long l; };
+
+        unsigned long bump(unsigned short x) {
+            unsigned char y;
+            y = 1;
+            return x + y;
+        }
+
+        unsigned long step(unsigned long x) {
+            unsigned short a[2] = {1, 2};
+            unsigned short *p;
+            struct Pair pair;
+            unsigned char c;
+            unsigned short s;
+            unsigned long l;
+            p = &a[1];
+            s = *p;
+            c = 3;
+            pair.c = c;
+            pair.s = s;
+            l = bump(pair.s);
+            pair.l = l + x;
+            return pair.l;
+        }
+        """
+    )
+
+    decl_types = {decl.name: decl.scalar_type for decl in program.variable_decls}
+    assert decl_types["x"] is ScalarType.UNSIGNED_LONG
+    assert decl_types["a__0"] is ScalarType.UNSIGNED_SHORT
+    assert decl_types["a__1"] is ScalarType.UNSIGNED_SHORT
+    assert decl_types["pair__c"] is ScalarType.UNSIGNED_CHAR
+    assert decl_types["pair__s"] is ScalarType.UNSIGNED_SHORT
+    assert decl_types["pair__l"] is ScalarType.UNSIGNED_LONG
+    assert decl_types["c"] is ScalarType.UNSIGNED_CHAR
+    assert decl_types["s"] is ScalarType.UNSIGNED_SHORT
+    assert decl_types["l"] is ScalarType.UNSIGNED_LONG
+
+
+def test_parse_unsigned_long_literal_suffix():
+    program = parse_program(
+        """
+        void step(void) {
+            unsigned long x;
+            x = 5UL;
+            x += 6lu;
+        }
+        """
+    )
+
+    first, second = program.body.statements
+    assert first == Assign(target="x", value=IntConst(5), mode=AssignMode.SET)
+    assert second == Assign(target="x", value=IntConst(6), mode=AssignMode.UPDATE_ADD)
+
+
+def test_reject_unsigned_long_long_type():
+    with pytest.raises(UnsupportedSyntaxError, match="variable declarations are supported"):
+        parse_program(
+            """
+            void step(void) {
+                unsigned long long x;
+                x = 1;
+            }
+            """
+        )
+
+
+def test_parse_local_vla_in_entry_block():
+    program = parse_program(
+        """
+        void step(int n) {
+            int a[n];
+            int i;
+            int x;
+            x = 0;
+            a[0] = 1;
+            i = 0;
+            x = a[i];
+        }
+        """
+    )
+
+    decl_types = {decl.name: decl.scalar_type for decl in program.variable_decls}
+    assert decl_types["n"] is ScalarType.INT
+    assert decl_types["i"] is ScalarType.INT
+    assert decl_types["x"] is ScalarType.INT
+    first = program.body.statements[0]
+    second = program.body.statements[1]
+    third = program.body.statements[2]
+    assert first == Assign(target="__rcc_vla_a_size", value=Var("n"), mode=AssignMode.SET)
+    assert second == ArrayDecl(name="a", size=Var("__rcc_vla_a_size"), scalar_type=ScalarType.INT)
+    assert third == Assign(target="x", value=IntConst(0), mode=AssignMode.SET)
+    assert any(isinstance(stmt, ArrayAssign) and stmt.array_name == "a" for stmt in program.body.statements)
+    assert program.body.statements[-1] == Assign(target="x", value=ArrayRead(array_name="a", index=Var("i")), mode=AssignMode.SET)
+
+
+def test_parse_vla_initializer_with_runtime_guard():
+    program = parse_program(
+        """
+        void step(int n) {
+            int a[n] = {1, 2};
+            int x;
+            x = a[1];
+        }
+        """
+    )
+
+    statements = program.body.statements
+    assert statements[0] == Assign(target="__rcc_vla_a_size", value=Var("n"), mode=AssignMode.SET)
+    assert statements[1] == ArrayDecl(name="a", size=Var("__rcc_vla_a_size"), scalar_type=ScalarType.INT)
+    assert statements[2] == Require(
+        condition=Compare(op=">=", left=Var("__rcc_vla_a_size"), right=IntConst(2)),
+        message="variable-length array initializer requires runtime size >= initializer length",
+    )
+    assert any(isinstance(stmt, While) for stmt in statements)
+    assert any(isinstance(stmt, ArrayAssign) and stmt.array_name == "a" and stmt.index == IntConst(1) for stmt in statements)
+
+
+def test_parse_vla_inside_called_helper():
+    program = parse_program(
+        """
+        int helper(int n) {
+            int a[n];
+            a[0] = n;
+            return a[0];
+        }
+
+        int step(int n) {
+            return helper(n);
+        }
+        """
+    )
+
+    def walk(block):
+        for stmt in block.statements:
+            yield stmt
+            if isinstance(stmt, If):
+                yield from walk(stmt.then_block)
+                yield from walk(stmt.else_block)
+            elif isinstance(stmt, While):
+                yield from walk(stmt.body)
+            elif isinstance(stmt, Block):
+                yield from walk(stmt)
+
+    statements = list(walk(program.body))
+    array_decl = next(stmt for stmt in statements if isinstance(stmt, ArrayDecl))
+    assert array_decl.scalar_type is ScalarType.INT
+    assert any(
+        isinstance(stmt, ArrayAssign) and stmt.array_name == array_decl.name
+        for stmt in statements
+    )
+    assert any(
+        isinstance(stmt, Assign)
+        and isinstance(stmt.value, ArrayRead)
+        and stmt.value.array_name == array_decl.name
+        for stmt in statements
+    )
+
+
+def test_parse_vla_not_at_start_of_block():
+    program = parse_program(
+        """
+        void step(int n) {
+            int x;
+            x = 1;
+            int a[n];
+            a[0] = x;
+        }
+        """
+    )
+
+    statements = program.body.statements
+    assert statements[0] == Assign(target="x", value=IntConst(1), mode=AssignMode.SET)
+    assert statements[1] == Assign(target="__rcc_vla_a_size", value=Var("n"), mode=AssignMode.SET)
+    assert statements[2] == ArrayDecl(name="a", size=Var("__rcc_vla_a_size"), scalar_type=ScalarType.INT)
+    assert any(isinstance(stmt, ArrayAssign) and stmt.array_name == "a" for stmt in statements)
+
+
+def test_reject_global_vla():
+    with pytest.raises(UnsupportedSyntaxError, match="variable-length arrays are only supported in local compound blocks"):
+        parse_program(
+            """
+            int n;
+            int a[n];
+
+            void step(void) {
+            }
+            """
+        )
+
+
+def test_reject_multidimensional_vla():
+    with pytest.raises(UnsupportedSyntaxError, match="variable-length arrays are only supported for 1-dimensional declarations"):
+        parse_program(
+            """
+            void step(int n) {
+                int a[n][2];
+            }
+            """
+        )
+
+
+def test_reject_address_of_vla_element():
+    with pytest.raises(UnsupportedSyntaxError, match="taking the address of variable-length array elements is not supported"):
+        parse_program(
+            """
+            void step(int n) {
+                int a[n];
+                int *p;
+                p = &a[0];
+            }
+            """
+        )
+
+
+def test_parse_vla_in_for_init_decl():
+    program = parse_program(
+        """
+        int step(int n) {
+            int i;
+            int total;
+            total = 0;
+            for (int a[n]; total < n; total++) {
+                a[total] = total + 1;
+                i = a[total];
+            }
+            return i;
+        }
+        """
+    )
+
+    def walk(block):
+        for stmt in block.statements:
+            yield stmt
+            if isinstance(stmt, If):
+                yield from walk(stmt.then_block)
+                yield from walk(stmt.else_block)
+            elif isinstance(stmt, While):
+                yield from walk(stmt.body)
+            elif isinstance(stmt, Block):
+                yield from walk(stmt)
+
+    statements = list(walk(program.body))
+    array_decl = next(stmt for stmt in statements if isinstance(stmt, ArrayDecl))
+    assert array_decl == ArrayDecl(name="a", size=Var("__rcc_vla_a_size"), scalar_type=ScalarType.INT)
+    assert any(
+        isinstance(stmt, ArrayAssign) and stmt.array_name == "a"
+        for stmt in statements
+    )
+    assert any(
+        isinstance(stmt, Assign)
+        and isinstance(stmt.value, ArrayRead)
+        and stmt.value.array_name == "a"
+        for stmt in statements
+    )
 
 
 def test_parse_unsigned_int_helper_and_entry_signatures():
@@ -291,6 +551,62 @@ def test_parse_unsigned_int_arrays_pointers_and_struct_fields():
     assert decl_types["s__x"] is ScalarType.UNSIGNED_INT
     assert decl_types["s__y"] is ScalarType.INT
     assert decl_types["z"] is ScalarType.UNSIGNED_INT
+
+
+def test_parse_enum_constants():
+    """Top-level enum declarations expose enumerator names as int constants."""
+    program = parse_program(
+        """
+        enum Color { RED, GREEN, BLUE };
+        void step(void) {
+            int c;
+            c = GREEN;
+        }
+        """
+    )
+
+    assert "c" in program.variables
+
+
+def test_parse_typedef_scalar_alias():
+    """typedef int myint resolves myint to int in variable declarations."""
+    program = parse_program(
+        """
+        typedef int myint;
+        void step(void) {
+            myint x;
+            x = 42;
+        }
+        """
+    )
+
+    assert "x" in program.variables
+    decl_types = {d.name: d.scalar_type for d in program.variable_decls}
+    assert decl_types["x"] is ScalarType.INT
+
+
+def test_parse_double_char_short_long_types():
+    """double, char, short, long are recognized as distinct ScalarType values."""
+    program = parse_program(
+        """
+        void step(void) {
+            double d;
+            char c;
+            short s;
+            long l;
+            d = 1.5;
+            c = 65;
+            s = 100;
+            l = 100000;
+        }
+        """
+    )
+
+    decl_types = {d.name: d.scalar_type for d in program.variable_decls}
+    assert decl_types["d"] is ScalarType.DOUBLE
+    assert decl_types["c"] is ScalarType.CHAR
+    assert decl_types["s"] is ScalarType.SHORT
+    assert decl_types["l"] is ScalarType.LONG
 
 
 def test_parse_float_scalar_and_signatures():
@@ -520,17 +836,80 @@ def test_parse_cross_block_goto_from_if():
     assert "y" in program.variables
 
 
-def test_reject_cross_block_goto_from_loop():
-    with pytest.raises(
-        UnsupportedSyntaxError,
-        match="goto from inside a loop is not supported",
-    ):
+def test_parse_cross_block_goto_from_loop():
+    """goto from inside a while loop to an outer label acts as break + skip."""
+    program = parse_program(
+        """
+        void step(void) {
+            int x; x = 5;
+            while (x > 0) {
+                if (x == 2) { goto done; }
+                x = x - 1;
+            }
+            done: x = x + 100;
+        }
+        """
+    )
+
+    assert "x" in program.variables
+
+
+def test_parse_minimal_backward_goto_loop_shape():
+    program = parse_program(
+        """
+        void step(void) {
+            int x;
+            int y;
+            x = 0;
+            y = 0;
+            loop:
+            y = y + 1;
+            if (y == 3) { goto done; }
+            goto loop;
+            done:
+            x = y;
+        }
+        """
+    )
+
+    assert "x" in program.variables
+    assert "y" in program.variables
+    assert any(isinstance(stmt, While) for stmt in program.body.statements)
+
+
+def test_reject_backward_goto_without_adjacent_exit_label():
+    with pytest.raises(UnsupportedSyntaxError, match="backward goto loop exit label must immediately follow the tail goto"):
         parse_program(
             """
             void step(void) {
-                int x; x = 5;
-                while (x > 0) { goto done; x = x - 1; }
-                done: x = x + 1;
+                int x;
+                x = 0;
+                loop:
+                x = x + 1;
+                if (x == 3) { goto done; }
+                goto loop;
+                x = 9;
+                done:
+                x = x + 1;
+            }
+            """
+        )
+
+
+def test_reject_backward_goto_crossing_declaration():
+    with pytest.raises(UnsupportedSyntaxError, match="backward goto loops must not cross declarations"):
+        parse_program(
+            """
+            void step(void) {
+                int x;
+                x = 0;
+                loop:
+                x = x + 1;
+                int y;
+                if (x == 3) { goto done; }
+                goto loop;
+                done:
+                x = x + 1;
             }
             """
         )
@@ -798,6 +1177,28 @@ def test_parse_deeply_nested_struct():
     assert any("c__top" in name for name in program.variables)
 
 
+def test_parse_array_of_struct():
+    program = parse_program(
+        """
+        struct Pair { int x; int y; };
+
+        void step(void) {
+            struct Pair a[3];
+            int r;
+            a[0].x = 10;
+            a[0].y = 20;
+            a[1].x = 30;
+            a[2].y = 60;
+            r = a[1].x + a[2].y;
+        }
+        """
+    )
+    # 3 elements * 2 fields = 6 struct scalars + r
+    assert any("a__0__x" in name for name in program.variables)
+    assert any("a__2__y" in name for name in program.variables)
+    assert "r" in program.variables
+
+
 def test_parse_struct_field_accesses():
     program = parse_program(
         """
@@ -995,6 +1396,30 @@ def test_reject_dynamic_pointer_arithmetic_non_const_variable():
         )
 
 
+def test_parse_dynamic_pointer_alias_in_loop():
+    """Dynamic pointer p = &a[i] inside a while loop with varying i."""
+    program = parse_program(
+        """
+        void step(void) {
+            int a[4];
+            int *p;
+            int i;
+            i = 0;
+            while (i < 4) {
+                p = &a[i];
+                *p = i;
+                i = i + 1;
+            }
+        }
+        """
+    )
+
+    assert any(name.startswith("a__0") for name in program.variables)
+    assert any(name.startswith("a__3") for name in program.variables)
+    all_names = [decl.name for decl in program.variable_decls]
+    assert any("__rcc_ptr_p_idx" in name for name in all_names)
+
+
 def test_parse_pointer_copy_alias():
     program = parse_program(
         """
@@ -1013,6 +1438,76 @@ def test_parse_pointer_copy_alias():
 
     assert "x" in program.variables
     assert "y" in program.variables
+
+
+def test_parse_minimal_double_pointer_alias():
+    program = parse_program(
+        """
+        void step(void) {
+            int x;
+            int y;
+            int *p;
+            int **pp;
+            p = &x;
+            pp = &p;
+            **pp = 1;
+            y = **pp;
+        }
+        """
+    )
+
+    assert "x" in program.variables
+    assert "y" in program.variables
+
+
+def test_parse_pointer_subtraction():
+    """p - q where both point into the same array yields an IntConst."""
+    program = parse_program(
+        """
+        void step(void) {
+            int a[4];
+            int *p;
+            int *q;
+            int d;
+            p = &a[1];
+            q = &a[3];
+            d = q - p;
+        }
+        """
+    )
+
+    assert "d" in program.variables
+
+
+def test_parse_extern_declaration_skipped():
+    """extern declarations are skipped; the actual definition is used."""
+    program = parse_program(
+        """
+        extern int g;
+        int g = 10;
+        void step(void) {
+            int x;
+            x = g;
+        }
+        """
+    )
+
+    assert "g" in program.variables
+    assert "x" in program.variables
+
+
+def test_parse_scalar_compound_literal():
+    """Scalar compound literal (int){5} is lowered to its inner value."""
+    program = parse_program(
+        """
+        void step(void) {
+            int x;
+            x = (int){5};
+        }
+        """
+    )
+
+    assert "x" in program.variables
 
 
 def test_parse_struct_pointer_field_accesses():
@@ -2576,7 +3071,35 @@ def test_parse_direct_self_recursive_helper_mixed_with_other_helper_call():
     assert "y" in program.variables
 
 
-def test_reject_mutual_recursive_helper_calls():
+def test_parse_tail_mutual_recursive_helper_calls():
+    program = parse_program(
+        """
+        int f(int x) {
+            if (x == 0) {
+                return 0;
+            }
+            return g(x - 1);
+        }
+
+        int g(int x) {
+            if (x == 0) {
+                return 1;
+            }
+            return f(x - 1);
+        }
+
+        void step(void) {
+            int y;
+            y = f(3);
+        }
+        """
+    )
+
+    assert program.name == "step"
+    assert "y" in program.variables
+
+
+def test_reject_additive_mutual_recursive_helper_calls():
     with pytest.raises(UnsupportedSyntaxError, match="recursive function calls are not supported"):
         parse_program(
             """
@@ -2591,7 +3114,7 @@ def test_reject_mutual_recursive_helper_calls():
                 if (x == 0) {
                     return 0;
                 }
-                return f(x - 1) + 1;
+                return f(x - 1);
             }
 
             void step(void) {
@@ -2600,6 +3123,35 @@ def test_reject_mutual_recursive_helper_calls():
             }
             """
         )
+
+
+def test_parse_direct_self_recursive_helper_with_loop_before_recursion():
+    """Loop without recursive call followed by recursive return is accepted."""
+    program = parse_program(
+        """
+        int sum_down(int n) {
+            int s;
+            int i;
+            s = 0;
+            i = 0;
+            while (i < n) {
+                s = s + 1;
+                i = i + 1;
+            }
+            if (n > 0) {
+                return sum_down(n - 1) + s;
+            }
+            return 0;
+        }
+
+        void step(void) {
+            int y;
+            y = sum_down(3);
+        }
+        """
+    )
+
+    assert "y" in program.variables
 
 
 def test_reject_direct_self_recursive_helper_with_loop_body():

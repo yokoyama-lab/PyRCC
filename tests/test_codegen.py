@@ -116,6 +116,205 @@ def test_emit_c_header_preserves_unsigned_int_arrays_and_struct_fields():
     assert "unsigned int z;" in header
 
 
+def test_emit_c_header_preserves_unsigned_char_short_long_state_fields():
+    program = parse_program(
+        """
+        struct Pair { unsigned char c; unsigned short s; unsigned long l; };
+
+        unsigned long step(unsigned long x) {
+            unsigned char c;
+            unsigned short s;
+            struct Pair pair;
+            c = 1;
+            s = 2;
+            pair.c = c;
+            pair.s = s;
+            pair.l = x + s;
+            return pair.l;
+        }
+        """
+    )
+
+    header = emit_c_header(program)
+
+    assert "unsigned long x;" in header
+    assert "unsigned char c;" in header
+    assert "unsigned short s;" in header
+    assert "unsigned char pair__c;" in header
+    assert "unsigned short pair__s;" in header
+    assert "unsigned long pair__l;" in header
+
+
+def test_emit_c_source_supports_local_vla():
+    program = parse_program(
+        """
+        void step(int n) {
+            int a[n];
+            int x;
+            x = 0;
+            a[0] = 1;
+            x = a[0];
+        }
+        """
+    )
+
+    c_source = emit_c_source(program)
+
+    assert "st->__rcc_vla_a_size = st->n;" in c_source
+    assert "int a[st->__rcc_vla_a_size];" in c_source
+    assert "a[st->__rcc_expr_tmp] = st->__rcc_expr_tmp__1;" in c_source
+    assert "st->x = a[0];" in c_source
+
+
+def test_emit_c_source_supports_vla_initializer_runtime_guard():
+    program = parse_program(
+        """
+        void step(int n) {
+            int a[n] = {1, 2};
+            int x;
+            x = a[1];
+        }
+        """
+    )
+
+    c_source = emit_c_source(program)
+
+    assert "#include <stdlib.h>" in c_source
+    assert "if (!(st->__rcc_vla_a_size >= 2)) {" in c_source
+    assert "abort();" in c_source
+    assert "while ((st->__rcc_vla_init_index < st->__rcc_vla_a_size)) {" in c_source
+    assert "a[0] = 1;" in c_source
+    assert "a[1] = 2;" in c_source
+
+
+def test_emit_c_source_supports_vla_inside_called_helper():
+    program = parse_program(
+        """
+        int helper(int n) {
+            int a[n];
+            a[0] = n;
+            return a[0];
+        }
+
+        int step(int n) {
+            return helper(n);
+        }
+        """
+    )
+
+    c_source = emit_c_source(program)
+
+    assert "st->__rcc_vla_a_size = st->n__1;" in c_source
+    assert "int a[st->__rcc_vla_a_size];" in c_source
+    assert "a[st->__rcc_expr_tmp] = st->__rcc_expr_tmp__1;" in c_source
+    assert "st->__rcc_call_result = a[0];" in c_source
+
+
+def test_emit_c_source_supports_vla_in_for_init_decl():
+    program = parse_program(
+        """
+        int step(int n) {
+            int i;
+            int total;
+            total = 0;
+            for (int a[n]; total < n; total++) {
+                a[total] = total + 1;
+                i = a[total];
+            }
+            return i;
+        }
+        """
+    )
+
+    c_source = emit_c_source(program)
+
+    assert "st->__rcc_vla_a_size = st->n;" in c_source
+    assert "int a[st->__rcc_vla_a_size];" in c_source
+    assert "while ((st->total < st->n)) {" in c_source
+    assert "a[st->__rcc_expr_tmp] = st->__rcc_expr_tmp__1;" in c_source
+    assert "st->i = a[st->total];" in c_source
+
+
+def test_emit_c_source_supports_minimal_double_pointer_alias():
+    program = parse_program(
+        """
+        void step(void) {
+            int x;
+            int y;
+            int *p;
+            int **pp;
+            p = &x;
+            pp = &p;
+            **pp = 1;
+            y = **pp;
+        }
+        """
+    )
+
+    c_source = emit_c_source(program)
+
+    assert "st->x = 1;" in c_source
+    assert "st->y = st->x;" in c_source
+
+
+def test_emit_c_source_supports_tail_mutual_recursive_helper_calls():
+    program = parse_program(
+        """
+        int f(int x) {
+            if (x == 0) {
+                return 0;
+            }
+            return g(x - 1);
+        }
+
+        int g(int x) {
+            if (x == 0) {
+                return 1;
+            }
+            return f(x - 1);
+        }
+
+        void step(void) {
+            int y;
+            y = f(3);
+        }
+        """
+    )
+
+    c_source = emit_c_source(program)
+
+    assert "st->__rcc_call_func = 0;" in c_source
+    assert "while ((st->__rcc_call_recur != 0)) {" in c_source
+    assert "if ((st->__rcc_call_func == 0)) {" in c_source
+    assert "st->__rcc_call_func = 1;" in c_source
+    assert "st->y = st->__rcc_call_result;" in c_source
+
+
+def test_emit_c_source_supports_minimal_backward_goto_loop_shape():
+    program = parse_program(
+        """
+        void step(void) {
+            int x;
+            int y;
+            x = 0;
+            y = 0;
+            loop:
+            y = y + 1;
+            if (y == 3) { goto done; }
+            goto loop;
+            done:
+            x = y;
+        }
+        """
+    )
+
+    c_source = emit_c_source(program)
+
+    assert "while (" in c_source
+    assert "st->y += 1;" in c_source
+    assert "st->x = st->y;" in c_source
+
+
 def test_emit_c_header_preserves_float_state_fields():
     program = parse_program(
         """

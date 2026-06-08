@@ -4,6 +4,9 @@ from dataclasses import dataclass
 
 from .errors import ValidationError
 from .ir import (
+    ArrayAssign,
+    ArrayDecl,
+    ArrayRead,
     Assign,
     AssignMode,
     BinOp,
@@ -21,7 +24,10 @@ from .ir import (
     Program,
     PushBranch,
     PushLoopCount,
+    Require,
+    RestoreArrayValue,
     RestoreValue,
+    SaveArrayValue,
     SaveValue,
     TernaryOp,
     UnaryOp,
@@ -136,10 +142,14 @@ def _prepare_execution(
 ) -> tuple[dict[str, int | float], History]:
     state = dict(program.initial_state)
     if initial_state:
-        unknown = sorted(set(initial_state) - set(state))
+        unknown = sorted(
+            name
+            for name in set(initial_state) - set(state)
+            if not isinstance(initial_state[name], list)
+        )
         if unknown:
             raise ValidationError(f"unknown state variables: {', '.join(unknown)}")
-        state.update(initial_state)
+        state.update({name: value for name, value in initial_state.items() if name in state})
     runtime_history = history.clone() if history is not None else History()
     return state, runtime_history
 
@@ -156,20 +166,37 @@ def _execute_block(
             continue
         if isinstance(stmt, Assign):
             value = _eval_expr(stmt.value, state)
-            if stmt.mode is AssignMode.SET:
-                state[stmt.target] = value
-            elif stmt.mode is AssignMode.UPDATE_ADD:
-                state[stmt.target] += value
-            elif stmt.mode is AssignMode.UPDATE_SUB:
-                state[stmt.target] -= value
-            elif stmt.mode is AssignMode.UPDATE_XOR:
-                state[stmt.target] ^= value
-            else:
-                raise AssertionError(f"unknown assignment mode: {stmt.mode}")
+            _apply_assignment(state, stmt.target, stmt.mode, value)
             _record_trace(
                 trace_events,
                 stmt,
                 f"{stmt.target} {_format_assign_op(stmt.mode)} {_format_expr(stmt.value)} -> {state[stmt.target]}",
+                state,
+                history,
+            )
+            continue
+        if isinstance(stmt, ArrayDecl):
+            size = int(_eval_expr(stmt.size, state))
+            if size < 0:
+                raise ValidationError("array size must be non-negative")
+            state[stmt.name] = [0] * size
+            _record_trace(
+                trace_events,
+                stmt,
+                f"array_decl {stmt.name}[{size}]",
+                state,
+                history,
+            )
+            continue
+        if isinstance(stmt, ArrayAssign):
+            index = _eval_array_index(stmt.array_name, stmt.index, state)
+            value = _eval_expr(stmt.value, state)
+            array = _eval_array(stmt.array_name, state)
+            _apply_assignment(array, index, stmt.mode, value)
+            _record_trace(
+                trace_events,
+                stmt,
+                f"{stmt.array_name}[{index}] {_format_assign_op(stmt.mode)} {_format_expr(stmt.value)} -> {array[index]}",
                 state,
                 history,
             )
@@ -201,8 +228,19 @@ def _execute_block(
                 history,
             )
             continue
+        if isinstance(stmt, Require):
+            if not _eval_condition(stmt.condition, state):
+                raise ValidationError(stmt.message)
+            _record_trace(
+                trace_events,
+                stmt,
+                f"require {_format_expr(stmt.condition)}",
+                state,
+                history,
+            )
+            continue
         if isinstance(stmt, SaveValue):
-            history.value_log.append(state[stmt.target])
+            _push_value_log(history, state[stmt.target])
             _record_trace(
                 trace_events,
                 stmt,
@@ -211,14 +249,36 @@ def _execute_block(
                 history,
             )
             continue
+        if isinstance(stmt, SaveArrayValue):
+            index = _eval_array_index(stmt.array_name, stmt.index, state)
+            value = _eval_array(stmt.array_name, state)[index]
+            _push_value_log(history, value)
+            _record_trace(
+                trace_events,
+                stmt,
+                f"save_array_value {stmt.array_name}[{index}] -> {value}",
+                state,
+                history,
+            )
+            continue
         if isinstance(stmt, RestoreValue):
-            if not history.value_log:
-                raise ValidationError("value log underflow")
-            state[stmt.target] = history.value_log.pop()
+            state[stmt.target] = _pop_value_log(history)
             _record_trace(
                 trace_events,
                 stmt,
                 f"restore_value {stmt.target} -> {state[stmt.target]}",
+                state,
+                history,
+            )
+            continue
+        if isinstance(stmt, RestoreArrayValue):
+            index = _eval_array_index(stmt.array_name, stmt.index, state)
+            value = _pop_value_log(history)
+            _eval_array(stmt.array_name, state)[index] = value
+            _record_trace(
+                trace_events,
+                stmt,
+                f"restore_array_value {stmt.array_name}[{index}] -> {value}",
                 state,
                 history,
             )
@@ -370,6 +430,9 @@ def _eval_compare(expr: Compare, state: dict[str, int | float]) -> bool:
 def _eval_expr(expr: Expr, state: dict[str, int | float]) -> int | float:
     if isinstance(expr, Var):
         return state[expr.name]
+    if isinstance(expr, ArrayRead):
+        index = _eval_array_index(expr.array_name, expr.index, state)
+        return _eval_array(expr.array_name, state)[index]
     if isinstance(expr, IntConst):
         return expr.value
     if isinstance(expr, FloatConst):
@@ -425,6 +488,52 @@ def _eval_expr(expr: Expr, state: dict[str, int | float]) -> int | float:
     raise AssertionError(f"unexpected expression type: {type(expr).__name__}")
 
 
+def _eval_array(name: str, state: dict[str, int | float]) -> list[int | float]:
+    array = state.get(name)
+    if not isinstance(array, list):
+        raise ValidationError(f"missing array variable: {name}")
+    return array
+
+
+def _eval_array_index(name: str, index_expr: Expr, state: dict[str, int | float]) -> int:
+    index = int(_eval_expr(index_expr, state))
+    array = _eval_array(name, state)
+    if index < 0 or index >= len(array):
+        raise ValidationError(f"array index out of bounds for {name}: {index}")
+    return index
+
+
+def _apply_assignment(
+    target,
+    key,
+    mode: AssignMode,
+    value: int | float,
+) -> None:
+    if mode is AssignMode.SET:
+        target[key] = value
+        return
+    if mode is AssignMode.UPDATE_ADD:
+        target[key] += value
+        return
+    if mode is AssignMode.UPDATE_SUB:
+        target[key] -= value
+        return
+    if mode is AssignMode.UPDATE_XOR:
+        target[key] ^= value
+        return
+    raise AssertionError(f"unknown assignment mode: {mode}")
+
+
+def _push_value_log(history: History, value: int | float) -> None:
+    history.value_log.append(value)
+
+
+def _pop_value_log(history: History) -> int | float:
+    if not history.value_log:
+        raise ValidationError("value log underflow")
+    return history.value_log.pop()
+
+
 def _format_state(state: dict[str, int | float], variables: tuple[str, ...]) -> str:
     if not variables:
         return "<empty>"
@@ -446,6 +555,8 @@ def _format_assign_op(mode: AssignMode) -> str:
 def _format_expr(expr: Expr) -> str:
     if isinstance(expr, Var):
         return expr.name
+    if isinstance(expr, ArrayRead):
+        return f"{expr.array_name}[{_format_expr(expr.index)}]"
     if isinstance(expr, IntConst):
         return str(expr.value)
     if isinstance(expr, FloatConst):

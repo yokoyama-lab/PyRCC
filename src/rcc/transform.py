@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from .ir import (
+    ArrayAssign,
+    ArrayDecl,
     Assign,
     AssignMode,
     Block,
@@ -16,7 +18,10 @@ from .ir import (
     Program,
     PushBranch,
     PushLoopCount,
+    Require,
+    RestoreArrayValue,
     RestoreValue,
+    SaveArrayValue,
     SaveValue,
     Stmt,
     Var,
@@ -121,18 +126,26 @@ def _forward_stmt(
 ) -> list[Stmt]:
     if isinstance(stmt, Block):
         return [_forward_block(stmt, loop_counters, eliminated, site_map)]
+    if isinstance(stmt, ArrayDecl):
+        return [stmt]
     if isinstance(stmt, Assign):
         if stmt.mode is AssignMode.SET:
             site_id = site_map.get(id(stmt))
             if site_id is not None and site_id in eliminated:
                 return [stmt]
-            return [SaveValue(target=stmt.target), stmt]
+            return [_save_stmt_for_set(stmt), stmt]
+        return [stmt]
+    if isinstance(stmt, ArrayAssign):
+        if stmt.mode is AssignMode.SET:
+            return [_save_stmt_for_set(stmt), stmt]
         return [stmt]
     if isinstance(stmt, PrintInt):
         return [stmt]
     if isinstance(stmt, PutChar):
         return [stmt]
     if isinstance(stmt, PutsString):
+        return [stmt]
+    if isinstance(stmt, Require):
         return [stmt]
     if isinstance(stmt, If):
         site_id = site_map.get(id(stmt))
@@ -191,8 +204,11 @@ def _reverse_block(
     site_map: dict[int, int],
     restore_values: dict[int, int | float],
 ) -> Block:
-    statements: list[Stmt] = []
+    declarations = [stmt for stmt in block.statements if isinstance(stmt, ArrayDecl)]
+    statements: list[Stmt] = list(declarations)
     for stmt in reversed(block.statements):
+        if isinstance(stmt, ArrayDecl):
+            continue
         statements.extend(_reverse_stmt(stmt, loop_counters, eliminated,
                                         site_map, restore_values))
     return Block(tuple(statements))
@@ -208,6 +224,8 @@ def _reverse_stmt(
     if isinstance(stmt, Block):
         return [_reverse_block(stmt, loop_counters, eliminated, site_map,
                                restore_values)]
+    if isinstance(stmt, ArrayDecl):
+        return [stmt]
     if isinstance(stmt, Assign):
         if stmt.mode is AssignMode.SET:
             site_id = site_map.get(id(stmt))
@@ -219,21 +237,19 @@ def _reverse_stmt(
                     return [Assign(target=stmt.target, value=value_expr,
                                    mode=AssignMode.SET)]
                 return []
-            return [RestoreValue(target=stmt.target)]
-        if stmt.mode is AssignMode.UPDATE_ADD:
-            return [Assign(target=stmt.target, value=stmt.value,
-                           mode=AssignMode.UPDATE_SUB)]
-        if stmt.mode is AssignMode.UPDATE_SUB:
-            return [Assign(target=stmt.target, value=stmt.value,
-                           mode=AssignMode.UPDATE_ADD)]
-        if stmt.mode is AssignMode.UPDATE_XOR:
-            return [Assign(target=stmt.target, value=stmt.value,
-                           mode=AssignMode.UPDATE_XOR)]
+            return [_restore_stmt_for_set(stmt)]
+        return [_invert_update_stmt(stmt)]
+    if isinstance(stmt, ArrayAssign):
+        if stmt.mode is AssignMode.SET:
+            return [_restore_stmt_for_set(stmt)]
+        return [_invert_update_stmt(stmt)]
     if isinstance(stmt, PrintInt):
         return []
     if isinstance(stmt, PutChar):
         return []
     if isinstance(stmt, PutsString):
+        return []
+    if isinstance(stmt, Require):
         return []
     if isinstance(stmt, If):
         site_id = site_map.get(id(stmt))
@@ -279,6 +295,10 @@ def _reverse_stmt(
                                     site_map, restore_values),
             )
         ]
+    if isinstance(stmt, SaveArrayValue):
+        return []
+    if isinstance(stmt, RestoreArrayValue):
+        return []
     raise AssertionError(f"unexpected statement type: {type(stmt).__name__}")
 
 
@@ -288,6 +308,42 @@ def _reverse_stmt(
 
 def _append_stmt(block: Block, stmt: Stmt) -> Block:
     return Block(block.statements + (stmt,))
+
+
+def _save_stmt_for_set(stmt: Assign | ArrayAssign) -> SaveValue | SaveArrayValue:
+    if isinstance(stmt, Assign):
+        return SaveValue(target=stmt.target)
+    if isinstance(stmt, ArrayAssign):
+        return SaveArrayValue(array_name=stmt.array_name, index=stmt.index)
+    raise AssertionError(f"unexpected set statement type: {type(stmt).__name__}")
+
+
+def _restore_stmt_for_set(stmt: Assign | ArrayAssign) -> RestoreValue | RestoreArrayValue:
+    if isinstance(stmt, Assign):
+        return RestoreValue(target=stmt.target)
+    if isinstance(stmt, ArrayAssign):
+        return RestoreArrayValue(array_name=stmt.array_name, index=stmt.index)
+    raise AssertionError(f"unexpected set statement type: {type(stmt).__name__}")
+
+
+def _invert_update_mode(mode: AssignMode) -> AssignMode:
+    if mode is AssignMode.UPDATE_ADD:
+        return AssignMode.UPDATE_SUB
+    if mode is AssignMode.UPDATE_SUB:
+        return AssignMode.UPDATE_ADD
+    if mode is AssignMode.UPDATE_XOR:
+        return AssignMode.UPDATE_XOR
+    raise AssertionError(f"unexpected update mode: {mode}")
+
+
+def _invert_update_stmt(stmt: Assign | ArrayAssign) -> Assign | ArrayAssign:
+    mode = _invert_update_mode(stmt.mode)
+    if isinstance(stmt, Assign):
+        return Assign(target=stmt.target, value=stmt.value, mode=mode)
+    if isinstance(stmt, ArrayAssign):
+        return ArrayAssign(array_name=stmt.array_name, index=stmt.index,
+                           value=stmt.value, mode=mode)
+    raise AssertionError(f"unexpected update statement type: {type(stmt).__name__}")
 
 
 def _next_loop_counter_name(variables: tuple[str, ...]) -> str:

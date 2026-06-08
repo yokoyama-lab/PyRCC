@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dump_reverse_ir:
             _write_section("reverse_ir", format_program(reverse_program))
             dumped_any = True
-        if args.analyze_history:
+        if args.analyze_history or args.optimize_history:
             sites = enumerate_history_sites(program)
             elim = analyze_dead_history(program, sites)
             _write_section("dead_history", format_elimination_result(elim, sites))
@@ -154,15 +154,11 @@ def main(argv: list[str] | None = None) -> int:
             _write_section("entropy", format_entropy_report(report))
             dumped_any = True
         if args.optimize_history:
-            sites = enumerate_history_sites(program)
-            elim = analyze_dead_history(program, sites)
             forward_program = build_forward_program(
                 program, eliminated_sites=elim.eliminated_sites)
             reverse_program = build_reverse_program(
                 program, eliminated_sites=elim.eliminated_sites,
                 restore_values=elim.restore_values)
-            generated = emit_c_bundle(program, history_mode=args.history_mode)
-            _write_section("dead_history", format_elimination_result(elim, sites))
             if args.dump_forward_ir:
                 _write_section("optimized_forward_ir",
                                format_program(forward_program))

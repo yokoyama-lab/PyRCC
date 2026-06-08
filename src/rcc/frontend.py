@@ -6,6 +6,9 @@ from pycparser import c_ast, c_parser
 
 from .errors import ParseError, UnsupportedSyntaxError, ValidationError
 from .ir import (
+    ArrayAssign,
+    ArrayDecl,
+    ArrayRead,
     Assign,
     AssignMode,
     BinOp,
@@ -19,6 +22,7 @@ from .ir import (
     PutsString,
     PrintInt,
     Program,
+    Require,
     TernaryOp,
     UnaryOp,
     Var,
@@ -29,6 +33,7 @@ from .ir import (
 )
 
 _ARITH_BINOPS = {"+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"}
+_POINTER_REF_PREFIX = "__ptr__:"
 
 
 @dataclass
@@ -42,6 +47,7 @@ class _LoweringContext:
     variable_decls: list[VariableDecl] = field(default_factory=list)
     scopes: list[dict[str, str]] = field(default_factory=lambda: [{}])
     array_scopes: list[dict[str, tuple[str, ...]]] = field(default_factory=lambda: [{}])
+    vla_scopes: list[dict[str, str]] = field(default_factory=lambda: [{}])
     struct_scopes: list[dict[str, dict[str, str]]] = field(default_factory=lambda: [{}])
     pointer_scopes: list[dict[str, str | DynamicPointerTarget | None]] = field(default_factory=lambda: [{}])
     used_internal_names: set[str] = field(default_factory=set)
@@ -50,17 +56,21 @@ class _LoweringContext:
     call_stack: list[str] = field(default_factory=list)
     array_dimensions: dict[str, tuple[int, ...]] = field(default_factory=dict)
     _const_values: dict[str, int] = field(default_factory=dict)
+    _tracked_values: dict[str, int] = field(default_factory=dict)
+    _type_aliases: dict[str, list[str]] = field(default_factory=dict)
     goto_flags: dict[str, str] = field(default_factory=dict)
 
     def push_scope(self) -> None:
         self.scopes.append({})
         self.array_scopes.append({})
+        self.vla_scopes.append({})
         self.struct_scopes.append({})
         self.pointer_scopes.append({})
 
     def pop_scope(self) -> None:
         self.scopes.pop()
         self.array_scopes.pop()
+        self.vla_scopes.pop()
         self.struct_scopes.pop()
         self.pointer_scopes.pop()
 
@@ -143,6 +153,28 @@ class _LoweringContext:
                 return scope[source_name]
         _raise_validation(node, f"use of undeclared array: {source_name}")
 
+    def declare_vla(self, source_name: str, node: c_ast.Node | None = None) -> str:
+        if (
+            source_name in self.scopes[-1]
+            or source_name in self.array_scopes[-1]
+            or source_name in self.vla_scopes[-1]
+            or source_name in self.struct_scopes[-1]
+            or source_name in self.pointer_scopes[-1]
+        ):
+            _raise_validation(node, f"duplicate declaration in the same scope: {source_name}")
+        internal_name = self._fresh_name(source_name)
+        self.vla_scopes[-1][source_name] = internal_name
+        return internal_name
+
+    def is_vla(self, source_name: str) -> bool:
+        return any(source_name in scope for scope in reversed(self.vla_scopes))
+
+    def resolve_vla(self, source_name: str, node: c_ast.Node | None = None) -> str:
+        for scope in reversed(self.vla_scopes):
+            if source_name in scope:
+                return scope[source_name]
+        _raise_validation(node, f"use of undeclared array: {source_name}")
+
     def declare_struct(
         self,
         source_name: str,
@@ -153,7 +185,12 @@ class _LoweringContext:
         initial_values: dict[str, int | float] | None = None,
     ) -> dict[str, str]:
         struct_scope = self.struct_scopes[-1]
-        if source_name in struct_scope or source_name in self.scopes[-1] or source_name in self.array_scopes[-1]:
+        if (
+            source_name in struct_scope
+            or source_name in self.scopes[-1]
+            or source_name in self.array_scopes[-1]
+            or source_name in self.vla_scopes[-1]
+        ):
             _raise_validation(node, f"duplicate declaration in the same scope: {source_name}")
         if struct_name not in self.struct_defs:
             _raise_validation(node, f"use of undeclared struct type: {struct_name}")
@@ -200,6 +237,7 @@ class _LoweringContext:
         if (
             source_name in self.scopes[-1]
             or source_name in self.array_scopes[-1]
+            or source_name in self.vla_scopes[-1]
             or source_name in self.struct_scopes[-1]
             or source_name in self.pointer_scopes[-1]
         ):
@@ -248,6 +286,19 @@ class _LoweringContext:
                     _raise_validation(node, f"use of uninitialized pointer: {source_name}")
                 if isinstance(target, DynamicPointerTarget):
                     _raise_validation(node, f"dynamic pointer cannot be resolved statically: {source_name}")
+                return target
+        _raise_validation(node, f"use of undeclared pointer: {source_name}")
+
+    def resolve_pointer_binding(
+        self,
+        source_name: str,
+        node: c_ast.Node | None = None,
+    ) -> str | DynamicPointerTarget:
+        for scope in reversed(self.pointer_scopes):
+            if source_name in scope:
+                target = scope[source_name]
+                if target is None:
+                    _raise_validation(node, f"use of uninitialized pointer: {source_name}")
                 return target
         _raise_validation(node, f"use of undeclared pointer: {source_name}")
 
@@ -309,6 +360,13 @@ class _LoweredCondition:
     expr: Expr = Compare(op="!=", left=IntConst(0), right=IntConst(0))
 
 
+@dataclass(frozen=True)
+class _ArrayRefInfo:
+    kind: str
+    source_name: str
+    indices: tuple[c_ast.Node, ...]
+
+
 _PAPER_CORE_COMPARE_OPS = {"==", "!=", "<", "<=", ">", ">="}
 _PAPER_CORE_EXPR_BINOPS = {"+", "-", "*"}
 
@@ -325,11 +383,30 @@ def parse_program(source: str, *, paper_core: bool = False) -> Program:
 
     context = _LoweringContext()
     for ext in file_ast.ext:
+        if isinstance(ext, c_ast.Decl) and isinstance(ext.type, c_ast.Enum):
+            val = 0
+            for e in (ext.type.values.enumerators if ext.type.values else []):
+                if e.value is not None:
+                    val = int(_evaluate_const_expr(
+                        _lower_expr(e.value, context), e.value,
+                        const_env=_global_const_env(context)))
+                context._const_values[e.name] = val
+                val += 1
+            continue
         if isinstance(ext, c_ast.Decl):
+            if getattr(ext, 'storage', None) and 'extern' in ext.storage:
+                continue
             if _is_struct_definition_decl(ext):
                 _register_struct_decl(ext, context)
                 continue
             _collect_global_decl(ext, context)
+            continue
+        if isinstance(ext, c_ast.Typedef):
+            if (
+                isinstance(ext.type, c_ast.TypeDecl)
+                and isinstance(ext.type.type, c_ast.IdentifierType)
+            ):
+                context._type_aliases[ext.name] = ext.type.type.names
             continue
         if isinstance(ext, c_ast.FuncDef):
             _validate_function_decl(ext.decl)
@@ -529,7 +606,7 @@ def _collect_global_decl(decl: c_ast.Decl, context: _LoweringContext) -> None:
         if decl.init is not None:
             context.assign_pointer(decl.name, _resolve_address_of_target(decl.init, context), decl)
         return
-    if _is_supported_scalar_pointer_decl(decl):
+    if _is_supported_pointer_decl(decl):
         context.declare_pointer(decl.name, decl)
         if decl.init is not None:
             context.assign_pointer(decl.name, _resolve_address_of_target(decl.init, context), decl)
@@ -540,13 +617,19 @@ def _collect_global_decl(decl: c_ast.Decl, context: _LoweringContext) -> None:
             return
         _declare_struct_var_with_initializer(decl, context, VariableRole.GLOBAL)
         return
+    if _is_struct_array_decl(decl):
+        _declare_struct_array(decl, context, VariableRole.GLOBAL)
+        return
+    _validate_vla_decl_shape(decl)
+    if _is_supported_vla_decl(decl):
+        _raise_unsupported(decl, "variable-length arrays are only supported in local compound blocks")
     if _is_supported_scalar_array_decl(decl):
         if decl.init is None:
             _declare_array(decl, context, VariableRole.GLOBAL)
             return
         _declare_array_with_initializer(decl, context, VariableRole.GLOBAL)
         return
-    scalar_type = _validate_scalar_decl(decl)
+    scalar_type = _validate_scalar_decl(decl, context._type_aliases)
     initial_value = None
     if decl.init is not None:
         initial_value = _evaluate_const_expr(
@@ -565,16 +648,22 @@ def _validate_function_decl(decl: c_ast.Decl) -> None:
     if decl.type.args is not None and decl.type.args.params:
         params = decl.type.args.params
         if not (_is_void_parameter_list(params) or _is_supported_parameter_list(params)):
-            _raise_unsupported(decl, "only int, unsigned int, and float parameters are supported")
+            _raise_unsupported(
+                decl,
+                "only int, unsigned int, unsigned char, unsigned short, unsigned long, float, double, char, short, and long parameters are supported",
+            )
     return_type_name = _function_return_type_name(decl)
-    if return_type_name not in {"void", "int", "unsigned int", "float"}:
-        _raise_unsupported(decl, "only void, int, unsigned int, and float functions are supported")
+    if return_type_name is None:
+        _raise_unsupported(decl, "unsupported function return type")
 
 
 def _validate_entry_function_decl(decl: c_ast.Decl) -> None:
     return_type_name = _function_return_type_name(decl)
-    if return_type_name not in {"void", "int", "unsigned int", "float"}:
-        _raise_unsupported(decl, "only void, int, unsigned int, and float entry functions are supported")
+    if return_type_name not in {"void", *tuple(_RETURN_TYPE_TO_SCALAR.keys())}:
+        _raise_unsupported(
+            decl,
+            "only void, int, unsigned int, unsigned char, unsigned short, unsigned long, float, double, char, short, and long entry functions are supported",
+        )
 
 
 def _is_void_parameter_list(params: list[c_ast.Node]) -> bool:
@@ -592,7 +681,18 @@ def _is_void_parameter_list(params: list[c_ast.Node]) -> bool:
 def _is_supported_parameter_list(params: list[c_ast.Node]) -> bool:
     return all(
         isinstance(param, c_ast.Decl)
-        and _decl_scalar_type(param) in {ScalarType.INT, ScalarType.UNSIGNED_INT, ScalarType.FLOAT}
+        and _decl_scalar_type(param) in {
+            ScalarType.INT,
+            ScalarType.UNSIGNED_INT,
+            ScalarType.UNSIGNED_CHAR,
+            ScalarType.UNSIGNED_SHORT,
+            ScalarType.UNSIGNED_LONG,
+            ScalarType.FLOAT,
+            ScalarType.DOUBLE,
+            ScalarType.CHAR,
+            ScalarType.SHORT,
+            ScalarType.LONG,
+        }
         and param.name is not None
         for param in params
     )
@@ -603,7 +703,23 @@ def _function_return_type_name(decl: c_ast.Decl) -> str | None:
     if (
         isinstance(return_type, c_ast.TypeDecl)
         and isinstance(return_type.type, c_ast.IdentifierType)
-        and return_type.type.names in (["void"], ["int"], ["unsigned", "int"], ["float"])
+        and return_type.type.names in (
+            ["void"],
+            ["int"],
+            ["unsigned", "int"],
+            ["unsigned", "char"],
+            ["unsigned", "short"],
+            ["unsigned", "short", "int"],
+            ["unsigned", "long"],
+            ["unsigned", "long", "int"],
+            ["float"],
+            ["double"],
+            ["char"],
+            ["short"],
+            ["short", "int"],
+            ["long"],
+            ["long", "int"],
+        )
     ):
         return " ".join(return_type.type.names)
     return None
@@ -611,6 +727,24 @@ def _function_return_type_name(decl: c_ast.Decl) -> str | None:
 
 def _decl_scalar_type(decl: c_ast.Decl) -> ScalarType:
     return _validate_scalar_decl(decl)
+
+
+_RETURN_TYPE_TO_SCALAR: dict[str, ScalarType] = {
+    "int": ScalarType.INT,
+    "unsigned int": ScalarType.UNSIGNED_INT,
+    "unsigned char": ScalarType.UNSIGNED_CHAR,
+    "unsigned short": ScalarType.UNSIGNED_SHORT,
+    "unsigned short int": ScalarType.UNSIGNED_SHORT,
+    "unsigned long": ScalarType.UNSIGNED_LONG,
+    "unsigned long int": ScalarType.UNSIGNED_LONG,
+    "float": ScalarType.FLOAT,
+    "double": ScalarType.DOUBLE,
+    "char": ScalarType.CHAR,
+    "short": ScalarType.SHORT,
+    "short int": ScalarType.SHORT,
+    "long": ScalarType.LONG,
+    "long int": ScalarType.LONG,
+}
 
 
 def _function_params(decl: c_ast.Decl) -> list[c_ast.Node]:
@@ -628,12 +762,21 @@ def _lower_compound_decl_item(
     statements: list,
 ) -> None:
     role = VariableRole.LOCAL if block_depth == 0 else VariableRole.BLOCK_LOCAL
+    if getattr(item, 'quals', None) and "const" in item.quals and item.init is not None:
+        try:
+            val = _evaluate_const_expr(
+                _lower_expr(item.init, context), item.init,
+                const_env=_global_const_env(context))
+            context._const_values[item.name] = int(val)
+            return
+        except Exception:
+            pass
     if _is_struct_pointer_decl(item):
         context.declare_pointer(item.name, item)
         if item.init is not None:
             context.assign_pointer(item.name, _resolve_address_of_target(item.init, context), item)
         return
-    if _is_supported_scalar_pointer_decl(item):
+    if _is_supported_pointer_decl(item):
         context.declare_pointer(item.name, item)
         if item.init is not None:
             context.assign_pointer(item.name, _resolve_address_of_target(item.init, context), item)
@@ -644,13 +787,20 @@ def _lower_compound_decl_item(
         else:
             statements.extend(_lower_struct_decl_with_initializer(item, context, role))
         return
+    if _is_struct_array_decl(item):
+        _declare_struct_array(item, context, role)
+        return
+    _validate_vla_decl_shape(item)
+    if _is_supported_vla_decl(item):
+        statements.extend(_lower_vla_decl_item(item, context))
+        return
     if _is_supported_scalar_array_decl(item):
         if item.init is None:
             _declare_array(item, context, role)
         else:
             statements.extend(_lower_array_decl_with_initializer(item, context, role))
         return
-    scalar_type = _validate_scalar_decl(item)
+    scalar_type = _validate_scalar_decl(item, context._type_aliases)
     internal_name = context.declare(item.name, role, item, scalar_type=scalar_type)
     if item.init is not None:
         init_expr = _lower_expr_with_effects(item.init, context)
@@ -668,7 +818,7 @@ def _lower_compound(
     block_depth: int = 0,
     pre_decls: tuple[c_ast.Decl, ...] | None = None,
 ) -> Block:
-    items = compound.block_items or []
+    items = _normalize_backward_goto_loops(compound.block_items or [])
 
     # Detect cross-block goto targets: labels in this compound targeted by gotos in nested if bodies.
     local_label_names = {it.name for it in items if isinstance(it, c_ast.Label)}
@@ -678,9 +828,7 @@ def _lower_compound(
             label_name = it.name
             for j in range(i):
                 src = items[j]
-                if isinstance(src, (c_ast.While, c_ast.DoWhile, c_ast.For)) and _block_contains_goto_to(src, label_name):
-                    _raise_unsupported(src, "goto from inside a loop is not supported")
-                if isinstance(src, c_ast.If) and _block_contains_goto_to(src, label_name):
+                if isinstance(src, (c_ast.While, c_ast.DoWhile, c_ast.For, c_ast.If)) and _block_contains_goto_to(src, label_name):
                     flag_name = context.allocate_temp(f"__rcc_goto_{label_name}")
                     cross_block_targets[label_name] = flag_name
                     context.goto_flags[label_name] = flag_name
@@ -774,6 +922,27 @@ def _lower_compound(
     return Block(tuple(statements))
 
 
+def _collect_assigned_names(node: c_ast.Node | None) -> set[str]:
+    """Collect names of variables assigned anywhere inside *node* (AST walk)."""
+    if node is None:
+        return set()
+    names: set[str] = set()
+    if isinstance(node, c_ast.Assignment) and isinstance(node.lvalue, c_ast.ID):
+        names.add(node.lvalue.name)
+    if isinstance(node, c_ast.UnaryOp) and node.op in {"p++", "p--", "++", "--"}:
+        if isinstance(node.expr, c_ast.ID):
+            names.add(node.expr.name)
+    for _child_name, child_node in node.children():
+        names |= _collect_assigned_names(child_node)
+    return names
+
+
+def _invalidate_loop_const_values(body_node: c_ast.Node, context: _LoweringContext) -> None:
+    """Remove tracked value entries for any variable assigned inside a loop body."""
+    for name in _collect_assigned_names(body_node):
+        context._tracked_values.pop(name, None)
+
+
 def _block_contains_goto_to(node: c_ast.Node | None, label_name: str) -> bool:
     """Recursively check whether node or any descendant is a Goto targeting label_name."""
     if node is None:
@@ -791,6 +960,82 @@ def _block_contains_goto_to(node: c_ast.Node | None, label_name: str) -> bool:
     if isinstance(node, c_ast.For):
         return _block_contains_goto_to(node.stmt, label_name)
     return False
+
+
+def _block_contains_goto_other_than(node: c_ast.Node | None, allowed_label: str) -> bool:
+    if node is None:
+        return False
+    if isinstance(node, c_ast.Goto):
+        return node.name != allowed_label
+    if isinstance(node, c_ast.Compound):
+        return any(_block_contains_goto_other_than(item, allowed_label) for item in (node.block_items or []))
+    if isinstance(node, c_ast.If):
+        return _block_contains_goto_other_than(node.iftrue, allowed_label) or _block_contains_goto_other_than(
+            node.iffalse, allowed_label
+        )
+    if isinstance(node, c_ast.Label):
+        return True
+    if isinstance(node, (c_ast.While, c_ast.DoWhile, c_ast.For)):
+        return _block_contains_goto_other_than(node.stmt, allowed_label)
+    return False
+
+
+def _normalize_backward_goto_loops(items: list[c_ast.Node]) -> list[c_ast.Node]:
+    normalized: list[c_ast.Node] = []
+    index = 0
+    while index < len(items):
+        item = items[index]
+        if not isinstance(item, c_ast.Label):
+            normalized.append(item)
+            index += 1
+            continue
+
+        loop_label = item.name
+        top_level_gotos = [
+            i for i in range(index + 1, len(items))
+            if isinstance(items[i], c_ast.Goto) and items[i].name == loop_label
+        ]
+        nested_backward_refs = [
+            i for i in range(index + 1, len(items))
+            if not isinstance(items[i], c_ast.Goto) and _block_contains_goto_to(items[i], loop_label)
+        ]
+        if not top_level_gotos and not nested_backward_refs:
+            normalized.append(item)
+            index += 1
+            continue
+        if nested_backward_refs or len(top_level_gotos) != 1:
+            offender = items[top_level_gotos[0]] if top_level_gotos else items[nested_backward_refs[0]]
+            _raise_unsupported(offender, "backward goto is only supported as a single tail jump in the same block")
+
+        tail_index = top_level_gotos[0]
+        if tail_index + 1 >= len(items) or not isinstance(items[tail_index + 1], c_ast.Label):
+            _raise_unsupported(items[tail_index], "backward goto loop exit label must immediately follow the tail goto")
+        exit_label = items[tail_index + 1]
+        assert isinstance(exit_label, c_ast.Label)
+
+        if any(_block_contains_goto_to(other, loop_label) or _block_contains_goto_to(other, exit_label.name) for other in items[:index]):
+            _raise_unsupported(item, "backward goto loops must not be targeted from outside the loop shape")
+        if any(_block_contains_goto_to(other, loop_label) or _block_contains_goto_to(other, exit_label.name) for other in items[tail_index + 2 :]):
+            _raise_unsupported(exit_label, "backward goto loops must not be targeted from outside the loop shape")
+
+        body_items = [item.stmt] + items[index + 1 : tail_index]
+        if any(isinstance(body_item, c_ast.Decl) for body_item in body_items):
+            _raise_unsupported(items[tail_index], "backward goto loops must not cross declarations")
+        if any(_block_contains_goto_other_than(body_item, exit_label.name) for body_item in body_items):
+            _raise_unsupported(items[tail_index], "backward goto loops support only a single same-block forward exit label")
+        if not any(_block_contains_goto_to(body_item, exit_label.name) for body_item in body_items):
+            _raise_unsupported(items[tail_index], "backward goto loops require a same-block forward exit goto")
+
+        normalized.append(
+            c_ast.While(
+                cond=c_ast.Constant(type="int", value="1"),
+                stmt=c_ast.Compound(block_items=body_items),
+                coord=getattr(item, "coord", None),
+            )
+        )
+        normalized.append(exit_label)
+        index = tail_index + 2
+    return normalized
 
 
 def _normalize_compound_items(
@@ -857,6 +1102,7 @@ def _lower_stmt(node: c_ast.Node, *, context: _LoweringContext):
     if isinstance(node, c_ast.DeclList):
         _raise_unsupported(node, "declaration lists are only supported inside blocks")
     if isinstance(node, c_ast.If):
+        invalidate_names = _collect_assigned_names(node.iftrue) | _collect_assigned_names(node.iffalse)
         lowered_condition = _lower_condition_with_short_circuit(node.cond, context)
         then_block = _ensure_block(node.iftrue, context=context)
         else_block = (
@@ -864,6 +1110,8 @@ def _lower_stmt(node: c_ast.Node, *, context: _LoweringContext):
             if node.iffalse is not None
             else Block(())
         )
+        for name in invalidate_names:
+            context._tracked_values.pop(name, None)
         branch = If(
             condition=lowered_condition.expr,
             then_block=then_block,
@@ -874,7 +1122,8 @@ def _lower_stmt(node: c_ast.Node, *, context: _LoweringContext):
             return branch
         return Block(lowered_condition.setup_statements + (branch,))
     if isinstance(node, c_ast.While):
-        if _contains_direct_loop_exit(node.stmt):
+        _invalidate_loop_const_values(node.stmt, context)
+        if _contains_direct_loop_exit(node.stmt, frozenset(context.goto_flags)):
             return _lower_while_with_loop_exit(node, context)
         body = _ensure_block(node.stmt, context=context)
         lowered_condition = _lower_condition_with_short_circuit(node.cond, context)
@@ -888,12 +1137,18 @@ def _lower_stmt(node: c_ast.Node, *, context: _LoweringContext):
         return Block(lowered_condition.setup_statements + (loop,))
     if isinstance(node, c_ast.EmptyStatement):
         return Block(())
+    if isinstance(node, c_ast.Switch):
+        return _lower_switch(node, context)
     _raise_unsupported(node, f"unsupported statement node: {type(node).__name__}")
 
 
 def _lower_assignment(node: c_ast.Assignment, context: _LoweringContext):
-    if isinstance(node.lvalue, c_ast.ArrayRef) and not _is_constant_array_index(node.lvalue):
-        return _lower_dynamic_array_assignment(node, context)
+    if isinstance(node.lvalue, c_ast.ArrayRef):
+        info = _classify_array_ref(node.lvalue, context)
+        if info.kind == "vla":
+            return _lower_vla_assignment(node, context)
+        if info.kind == "dynamic":
+            return _lower_dynamic_array_assignment(node, context)
     if (
         isinstance(node.lvalue, c_ast.UnaryOp)
         and node.lvalue.op == "*"
@@ -905,9 +1160,9 @@ def _lower_assignment(node: c_ast.Assignment, context: _LoweringContext):
     statements = lowered_assignment.prefix_statements + lowered_assignment.suffix_statements
     if node.op == "=" and isinstance(node.lvalue, c_ast.ID):
         if isinstance(node.rvalue, c_ast.Constant) and node.rvalue.type == "int":
-            context._const_values[node.lvalue.name] = int(node.rvalue.value, 0)
+            context._tracked_values[node.lvalue.name] = int(node.rvalue.value, 0)
         else:
-            context._const_values.pop(node.lvalue.name, None)
+            context._tracked_values.pop(node.lvalue.name, None)
     if len(statements) == 1:
         return statements[0]
     return Block(statements)
@@ -916,9 +1171,12 @@ def _lower_assignment(node: c_ast.Assignment, context: _LoweringContext):
 def _lower_for(node: c_ast.For, context: _LoweringContext) -> Block:
     context.push_scope()
     try:
+        _invalidate_loop_const_values(node.stmt, context)
+        if node.next is not None:
+            _invalidate_loop_const_values(node.next, context)
         init_stmts = _lower_for_component(node.init, context, position="for-init")
         next_stmts = _lower_for_component(node.next, context, position="for-next")
-        if _contains_direct_loop_exit(node.stmt):
+        if _contains_direct_loop_exit(node.stmt, frozenset(context.goto_flags)):
             return _lower_for_with_loop_exit(node, context, init_stmts, next_stmts)
         lowered_condition = _lower_condition_with_short_circuit(node.cond, context) if node.cond is not None else _raise_and_return(
             node, "for conditions must not be omitted"
@@ -976,7 +1234,8 @@ def _lower_for_with_loop_exit(
 
 
 def _lower_do_while(node: c_ast.DoWhile, context: _LoweringContext) -> Block:
-    if _contains_direct_loop_exit(node.stmt):
+    _invalidate_loop_const_values(node.stmt, context)
+    if _contains_direct_loop_exit(node.stmt, frozenset(context.goto_flags)):
         return _lower_do_while_with_loop_exit(node, context)
     body = _ensure_block(node.stmt, context=context)
     lowered_condition = _lower_condition_with_short_circuit(node.cond, context)
@@ -1058,7 +1317,7 @@ def _lower_for_decl_list(node: c_ast.DeclList, context: _LoweringContext) -> lis
             if decl.init is not None:
                 context.assign_pointer(decl.name, _resolve_address_of_target(decl.init, context), decl)
             continue
-        if _is_supported_scalar_pointer_decl(decl):
+        if _is_supported_pointer_decl(decl):
             context.declare_pointer(decl.name, decl)
             if decl.init is not None:
                 context.assign_pointer(decl.name, _resolve_address_of_target(decl.init, context), decl)
@@ -1069,13 +1328,20 @@ def _lower_for_decl_list(node: c_ast.DeclList, context: _LoweringContext) -> lis
             else:
                 statements.extend(_lower_struct_decl_with_initializer(decl, context, VariableRole.BLOCK_LOCAL))
             continue
+        if _is_struct_array_decl(decl):
+            _declare_struct_array(decl, context, VariableRole.BLOCK_LOCAL)
+            continue
+        _validate_vla_decl_shape(decl)
+        if _is_supported_vla_decl(decl):
+            statements.extend(_lower_vla_decl_item(decl, context))
+            continue
         if _is_supported_scalar_array_decl(decl):
             if decl.init is None:
                 _declare_array(decl, context, VariableRole.BLOCK_LOCAL)
             else:
                 statements.extend(_lower_array_decl_with_initializer(decl, context, VariableRole.BLOCK_LOCAL))
             continue
-        scalar_type = _validate_scalar_decl(decl)
+        scalar_type = _validate_scalar_decl(decl, context._type_aliases)
         internal_name = context.declare(decl.name, VariableRole.BLOCK_LOCAL, decl, scalar_type=scalar_type)
         if decl.init is not None:
             init_expr = _lower_expr_with_effects(decl.init, context)
@@ -1131,7 +1397,24 @@ def _lower_update_unary(node: c_ast.UnaryOp, context: _LoweringContext, *, conte
     _raise_unsupported(node, f"unsupported unary update operator {node.op!r}")
 
 
+def _lower_pointer_subtraction(node: c_ast.BinaryOp, context: _LoweringContext) -> Expr:
+    """Compute p - q as an integer when both point into the same array."""
+    left_target = context.resolve_pointer(node.left.name, node)
+    right_target = context.resolve_pointer(node.right.name, node)
+    for scope in reversed(context.array_scopes):
+        for _array_name, names in scope.items():
+            if left_target in names and right_target in names:
+                diff = names.index(left_target) - names.index(right_target)
+                return IntConst(diff)
+    _raise_unsupported(node, "pointer subtraction is only supported for pointers to elements of the same array")
+
+
 def _lower_pointer_assignment(node: c_ast.Assignment, context: _LoweringContext) -> Block:
+    if node.op in ("+=", "-="):
+        synth = c_ast.Assignment(
+            op="=", lvalue=node.lvalue,
+            rvalue=c_ast.BinaryOp(op=node.op[0], left=c_ast.ID(node.lvalue.name), right=node.rvalue))
+        return _lower_pointer_assignment(synth, context)
     if node.op != "=":
         _raise_unsupported(node, "pointer assignments only support '='")
     assert isinstance(node.lvalue, c_ast.ID)
@@ -1142,8 +1425,8 @@ def _lower_pointer_assignment(node: c_ast.Assignment, context: _LoweringContext)
             _raise_unsupported(node, "pointer arithmetic assignments must read from a named pointer")
         if isinstance(node.rvalue.right, c_ast.Constant) and node.rvalue.right.type == "int":
             offset = int(node.rvalue.right.value, 0)
-        elif isinstance(node.rvalue.right, c_ast.ID) and node.rvalue.right.name in context._const_values:
-            offset = context._const_values[node.rvalue.right.name]
+        elif isinstance(node.rvalue.right, c_ast.ID) and node.rvalue.right.name in (context._const_values | context._tracked_values):
+            offset = (context._const_values | context._tracked_values)[node.rvalue.right.name]
         else:
             _raise_unsupported(node, "pointer arithmetic assignments require an integer constant offset")
         if node.rvalue.op == "-":
@@ -1164,6 +1447,11 @@ def _lower_pointer_assignment(node: c_ast.Assignment, context: _LoweringContext)
         target_name = context.resolve_pointer_offset(node.rvalue.left.name, offset, node)
     elif isinstance(node.rvalue, c_ast.ID) and context.is_pointer(node.rvalue.name):
         target_name = context.resolve_pointer(node.rvalue.name, node)
+    elif isinstance(node.rvalue, c_ast.UnaryOp) and node.rvalue.op == "*":
+        slot_name = _resolve_pointer_slot(node.rvalue, context)
+        if slot_name is None:
+            _raise_unsupported(node.rvalue, "pointer assignments only support reading through a named pointer-to-pointer")
+        target_name = context.resolve_pointer(slot_name, node.rvalue)
     else:
         # Check for dynamic &a[i] pattern
         dyn_result = _try_resolve_dynamic_address_of(node.rvalue, context)
@@ -1288,15 +1576,11 @@ def _lower_entry_body_items(
         active_name = context.allocate_temp("__rcc_entry_active", None)
         statements += (Assign(target=active_name, value=IntConst(1), mode=AssignMode.SET, coord=coord),)
         result_name: str | None = None
-        if return_type in {"int", "unsigned int", "float"}:
+        if return_type in _RETURN_TYPE_TO_SCALAR:
             result_name = context.allocate_temp(
                 "__rcc_entry_result",
                 None,
-                scalar_type=(
-                    ScalarType.UNSIGNED_INT
-                    if return_type == "unsigned int"
-                    else ScalarType.FLOAT if return_type == "float" else ScalarType.INT
-                ),
+                scalar_type=_RETURN_TYPE_TO_SCALAR[return_type],
             )
         statements += _lower_helper_body_items(
             items,
@@ -1322,8 +1606,8 @@ def _lower_func_call_expr(node: c_ast.FuncCall, context: _LoweringContext) -> _L
     if not isinstance(callee.decl.type, c_ast.FuncDecl):
         raise ValidationError("function declaration is malformed")
     return_type = _function_return_type_name(callee.decl)
-    if return_type not in {"int", "unsigned int", "float"}:
-        _raise_unsupported(node, "expression calls require an int, unsigned int, or float returning function")
+    if return_type is None or return_type not in _RETURN_TYPE_TO_SCALAR:
+        _raise_unsupported(node, "expression calls require a scalar-returning function")
     params = _function_params(callee.decl)
     args = node.args.exprs if node.args is not None else []
     if len(params) != len(args):
@@ -1342,6 +1626,10 @@ def _lower_func_call_expr(node: c_ast.FuncCall, context: _LoweringContext) -> _L
                 )
             return _lower_direct_recursive_func_call_expr(node, context, callee, items)
         return _lower_tail_recursive_func_call_expr(node, context, callee, items)
+    mutual_pair = _find_supported_mutual_tail_pair(callee, context)
+    if mutual_pair is not None:
+        partner, partner_items = mutual_pair
+        return _lower_mutual_tail_recursive_func_call_expr(node, context, callee, items, partner, partner_items)
 
     context.push_scope()
     context.call_stack.append(node.name.name)
@@ -1359,11 +1647,7 @@ def _lower_func_call_expr(node: c_ast.FuncCall, context: _LoweringContext) -> _L
         result_name = context.allocate_temp(
             "__rcc_call_result",
             node,
-            scalar_type=(
-                ScalarType.UNSIGNED_INT
-                if return_type == "unsigned int"
-                else ScalarType.FLOAT if return_type == "float" else ScalarType.INT
-            ),
+            scalar_type=_RETURN_TYPE_TO_SCALAR[return_type],
         )
         active_name = context.allocate_temp("__rcc_call_active", node)
         lowered_body = _lower_helper_body_items(
@@ -1396,7 +1680,7 @@ def _lower_tail_recursive_func_call_expr(
     assert isinstance(node.name, c_ast.ID)
     assert isinstance(callee.decl.type, c_ast.FuncDecl)
     return_type = _function_return_type_name(callee.decl)
-    assert return_type in {"int", "unsigned int", "float"}
+    assert return_type in _RETURN_TYPE_TO_SCALAR
     params = _function_params(callee.decl)
     args = node.args.exprs if node.args is not None else []
 
@@ -1418,11 +1702,7 @@ def _lower_tail_recursive_func_call_expr(
         result_name = context.allocate_temp(
             "__rcc_call_result",
             node,
-            scalar_type=(
-                ScalarType.UNSIGNED_INT
-                if return_type == "unsigned int"
-                else ScalarType.FLOAT if return_type == "float" else ScalarType.INT
-            ),
+            scalar_type=_RETURN_TYPE_TO_SCALAR[return_type],
         )
         active_name = context.allocate_temp("__rcc_call_active", node)
         recur_name = context.allocate_temp("__rcc_call_recur", node)
@@ -1469,14 +1749,9 @@ def _lower_direct_recursive_func_call_expr(
     assert isinstance(node.name, c_ast.ID)
     assert isinstance(callee.decl.type, c_ast.FuncDecl)
     return_type = _function_return_type_name(callee.decl)
-    if return_type not in {"int", "unsigned int", "float"}:
-        _raise_unsupported(node, "direct self-recursive returns are only supported for int-returning functions")
-    if return_type == "float":
-        result_scalar_type = ScalarType.FLOAT
-    elif return_type == "unsigned int":
-        result_scalar_type = ScalarType.UNSIGNED_INT
-    else:
-        result_scalar_type = ScalarType.INT
+    if return_type is None or return_type not in _RETURN_TYPE_TO_SCALAR:
+        _raise_unsupported(node, "direct self-recursive returns are only supported for scalar-returning functions")
+    result_scalar_type = _RETURN_TYPE_TO_SCALAR[return_type]
     params = _function_params(callee.decl)
     args = node.args.exprs if node.args is not None else []
     if len(params) != len(args) or not params:
@@ -1535,6 +1810,314 @@ def _lower_direct_recursive_func_call_expr(
     finally:
         context.call_stack.pop()
         context.pop_scope()
+
+
+def _lower_mutual_tail_recursive_func_call_expr(
+    node: c_ast.FuncCall,
+    context: _LoweringContext,
+    callee: c_ast.FuncDef,
+    items: list[c_ast.Node],
+    partner: c_ast.FuncDef,
+    partner_items: list[c_ast.Node],
+) -> _LoweredExpr:
+    assert isinstance(node.name, c_ast.ID)
+    assert isinstance(callee.decl.type, c_ast.FuncDecl)
+    assert isinstance(partner.decl.type, c_ast.FuncDecl)
+    callee_name = node.name.name
+    partner_name = partner.decl.name
+    assert partner_name is not None
+    params = _function_params(callee.decl)
+    partner_params = _function_params(partner.decl)
+    args = node.args.exprs if node.args is not None else []
+
+    context.push_scope()
+    context.call_stack.extend((callee_name, partner_name))
+    try:
+        prefix_statements: tuple = ()
+        callee_param_names: dict[str, str] = {}
+        partner_param_names: dict[str, str] = {}
+        lowered_args = [_lower_expr_with_effects(arg, context) for arg in args]
+        for param, lowered_arg in zip(params, lowered_args, strict=False):
+            assert isinstance(param, c_ast.Decl) and param.name is not None
+            internal_name = context.allocate_temp(f"__rcc_call_{callee_name}_{param.name}", param, scalar_type=ScalarType.INT)
+            callee_param_names[param.name] = internal_name
+            prefix_statements += lowered_arg.prefix_statements
+            prefix_statements += (
+                Assign(target=internal_name, value=lowered_arg.expr, mode=AssignMode.SET, coord=_coord_str(param)),
+            )
+            prefix_statements += lowered_arg.suffix_statements
+        for param in partner_params:
+            assert isinstance(param, c_ast.Decl) and param.name is not None
+            internal_name = context.allocate_temp(f"__rcc_call_{partner_name}_{param.name}", param, scalar_type=ScalarType.INT)
+            partner_param_names[param.name] = internal_name
+        result_name = context.allocate_temp("__rcc_call_result", node, scalar_type=ScalarType.INT)
+        active_name = context.allocate_temp("__rcc_call_active", node)
+        recur_name = context.allocate_temp("__rcc_call_recur", node)
+        selector_name = context.allocate_temp("__rcc_call_func", node)
+        callee_body = _lower_bound_mutual_tail_recursive_helper_body_items(
+            items,
+            context,
+            function_name=callee_name,
+            param_names=callee_param_names,
+            result_name=result_name,
+            active_name=active_name,
+            recur_name=recur_name,
+            selector_name=selector_name,
+            partner_name=partner_name,
+            partner_param_names=partner_param_names,
+            partner_selector=1,
+            decl_role=VariableRole.TEMP_EXPR,
+        )
+        partner_body = _lower_bound_mutual_tail_recursive_helper_body_items(
+            partner_items,
+            context,
+            function_name=partner_name,
+            param_names=partner_param_names,
+            result_name=result_name,
+            active_name=active_name,
+            recur_name=recur_name,
+            selector_name=selector_name,
+            partner_name=callee_name,
+            partner_param_names=callee_param_names,
+            partner_selector=0,
+            decl_role=VariableRole.TEMP_EXPR,
+        )
+        return _LoweredExpr(
+            prefix_statements=prefix_statements
+            + (
+                Assign(target=selector_name, value=IntConst(0), mode=AssignMode.SET, coord=_coord_str(node)),
+                Assign(target=recur_name, value=IntConst(1), mode=AssignMode.SET, coord=_coord_str(node)),
+                While(
+                    condition=Compare(op="!=", left=Var(recur_name), right=IntConst(0)),
+                    body=Block(
+                        (
+                            Assign(target=recur_name, value=IntConst(0), mode=AssignMode.SET, coord=_coord_str(node)),
+                            Assign(target=active_name, value=IntConst(1), mode=AssignMode.SET, coord=_coord_str(node)),
+                            If(
+                                condition=Compare(op="==", left=Var(selector_name), right=IntConst(0)),
+                                then_block=Block(callee_body),
+                                else_block=Block(partner_body),
+                                coord=_coord_str(node),
+                            ),
+                        )
+                    ),
+                    coord=_coord_str(node),
+                ),
+            ),
+            expr=Var(result_name),
+        )
+    finally:
+        context.call_stack.pop()
+        context.call_stack.pop()
+        context.pop_scope()
+
+
+def _lower_bound_mutual_tail_recursive_helper_body_items(
+    items: list[c_ast.Node],
+    context: _LoweringContext,
+    *,
+    function_name: str,
+    param_names: dict[str, str],
+    result_name: str,
+    active_name: str,
+    recur_name: str,
+    selector_name: str,
+    partner_name: str,
+    partner_param_names: dict[str, str],
+    partner_selector: int,
+    decl_role: VariableRole,
+) -> tuple:
+    context.push_scope()
+    context.scopes[-1].update(param_names)
+    try:
+        return _lower_mutual_tail_recursive_helper_body_items(
+            items,
+            context,
+            function_name=function_name,
+            result_name=result_name,
+            active_name=active_name,
+            recur_name=recur_name,
+            selector_name=selector_name,
+            partner_name=partner_name,
+            partner_param_names=partner_param_names,
+            partner_selector=partner_selector,
+            decl_role=decl_role,
+        )
+    finally:
+        context.pop_scope()
+
+
+def _lower_mutual_tail_recursive_helper_body_items(
+    items: list[c_ast.Node],
+    context: _LoweringContext,
+    *,
+    function_name: str,
+    result_name: str,
+    active_name: str,
+    recur_name: str,
+    selector_name: str,
+    partner_name: str,
+    partner_param_names: dict[str, str],
+    partner_selector: int,
+    decl_role: VariableRole,
+) -> tuple:
+    statements: tuple = ()
+    for item in items:
+        statements += _lower_mutual_tail_recursive_helper_body_item(
+            item,
+            context,
+            function_name=function_name,
+            result_name=result_name,
+            active_name=active_name,
+            recur_name=recur_name,
+            selector_name=selector_name,
+            partner_name=partner_name,
+            partner_param_names=partner_param_names,
+            partner_selector=partner_selector,
+            decl_role=decl_role,
+        )
+    return statements
+
+
+def _lower_mutual_tail_recursive_helper_body_item(
+    item: c_ast.Node,
+    context: _LoweringContext,
+    *,
+    function_name: str,
+    result_name: str,
+    active_name: str,
+    recur_name: str,
+    selector_name: str,
+    partner_name: str,
+    partner_param_names: dict[str, str],
+    partner_selector: int,
+    decl_role: VariableRole,
+) -> tuple:
+    if isinstance(item, c_ast.Compound):
+        context.push_scope()
+        try:
+            return _lower_mutual_tail_recursive_helper_body_items(
+                item.block_items or [],
+                context,
+                function_name=function_name,
+                result_name=result_name,
+                active_name=active_name,
+                recur_name=recur_name,
+                selector_name=selector_name,
+                partner_name=partner_name,
+                partner_param_names=partner_param_names,
+                partner_selector=partner_selector,
+                decl_role=decl_role,
+            )
+        finally:
+            context.pop_scope()
+    if isinstance(item, c_ast.Return):
+        if (
+            item.expr is not None
+            and isinstance(item.expr, c_ast.FuncCall)
+            and isinstance(item.expr.name, c_ast.ID)
+            and item.expr.name.name == partner_name
+        ):
+            args = item.expr.args.exprs if item.expr.args is not None else []
+            if len(args) != len(partner_param_names):
+                _raise_validation(item, f"call argument count mismatch for {partner_name}")
+            lowered_args = [_lower_expr_with_effects(arg, context) for arg in args]
+            statements: tuple = ()
+            for param_name, lowered_arg in zip(partner_param_names.values(), lowered_args, strict=False):
+                statements += lowered_arg.prefix_statements
+                statements += (
+                    Assign(target=param_name, value=lowered_arg.expr, mode=AssignMode.SET, coord=_coord_str(item)),
+                )
+                statements += lowered_arg.suffix_statements
+            return (
+                If(
+                    condition=Compare(op="!=", left=Var(active_name), right=IntConst(0)),
+                    then_block=Block(
+                        statements
+                        + (
+                            Assign(target=selector_name, value=IntConst(partner_selector), mode=AssignMode.SET, coord=_coord_str(item)),
+                            Assign(target=active_name, value=IntConst(0), mode=AssignMode.SET, coord=_coord_str(item)),
+                            Assign(target=recur_name, value=IntConst(1), mode=AssignMode.SET, coord=_coord_str(item)),
+                        )
+                    ),
+                    else_block=Block(()),
+                    coord=_coord_str(item),
+                ),
+            )
+        return _lower_helper_body_item(
+            item,
+            context,
+            result_name=result_name,
+            active_name=active_name,
+            return_type="int",
+            decl_role=decl_role,
+        )
+    if isinstance(item, c_ast.If):
+        lowered_condition = _lower_condition_with_short_circuit(item.cond, context)
+        then_block = Block(
+            _lower_mutual_tail_recursive_helper_body_item(
+                item.iftrue,
+                context,
+                function_name=function_name,
+                result_name=result_name,
+                active_name=active_name,
+                recur_name=recur_name,
+                selector_name=selector_name,
+                partner_name=partner_name,
+                partner_param_names=partner_param_names,
+                partner_selector=partner_selector,
+                decl_role=decl_role,
+            )
+        )
+        else_block = (
+            Block(
+                _lower_mutual_tail_recursive_helper_body_item(
+                    item.iffalse,
+                    context,
+                    function_name=function_name,
+                    result_name=result_name,
+                    active_name=active_name,
+                    recur_name=recur_name,
+                    selector_name=selector_name,
+                    partner_name=partner_name,
+                    partner_param_names=partner_param_names,
+                    partner_selector=partner_selector,
+                    decl_role=decl_role,
+                )
+            )
+            if item.iffalse is not None
+            else Block(())
+        )
+        return (
+            If(
+                condition=Compare(op="!=", left=Var(active_name), right=IntConst(0)),
+                then_block=Block(
+                    lowered_condition.setup_statements
+                    + (
+                        If(
+                            condition=lowered_condition.expr,
+                            then_block=then_block,
+                            else_block=else_block,
+                            coord=_coord_str(item),
+                        ),
+                    )
+                ),
+                else_block=Block(()),
+                coord=_coord_str(item),
+            ),
+        )
+    if isinstance(item, c_ast.Decl):
+        return _lower_helper_decl_item(item, context, active_name=active_name, decl_role=decl_role)
+    lowered_stmt = _lower_stmt(item, context=context)
+    wrapped_block = lowered_stmt if isinstance(lowered_stmt, Block) else Block((lowered_stmt,))
+    return (
+        If(
+            condition=Compare(op="!=", left=Var(active_name), right=IntConst(0)),
+            then_block=wrapped_block,
+            else_block=Block(()),
+            coord=_coord_str(item),
+        ),
+    )
 
 
 def _lower_helper_body_items(
@@ -2008,6 +2591,70 @@ def _contains_recursive_self_call(node: c_ast.Node | None, function_name: str) -
     return False
 
 
+def _contains_named_function_call(node: c_ast.Node | None, function_names: frozenset[str]) -> bool:
+    if node is None:
+        return False
+    if isinstance(node, c_ast.FuncCall) and isinstance(node.name, c_ast.ID) and node.name.name in function_names:
+        return True
+    return any(_contains_named_function_call(child, function_names) for _, child in node.children())
+
+
+def _collect_named_function_calls(node: c_ast.Node | None) -> set[str]:
+    if node is None:
+        return set()
+    calls: set[str] = set()
+    if isinstance(node, c_ast.FuncCall) and isinstance(node.name, c_ast.ID):
+        calls.add(node.name.name)
+    for _, child in node.children():
+        calls.update(_collect_named_function_calls(child))
+    return calls
+
+
+def _find_supported_mutual_tail_pair(
+    callee: c_ast.FuncDef,
+    context: _LoweringContext,
+) -> tuple[c_ast.FuncDef, list[c_ast.Node]] | None:
+    callee_name = callee.decl.name
+    if callee_name is None or _function_return_type_name(callee.decl) != "int":
+        return None
+    params = _function_params(callee.decl)
+    if not params or any(_decl_scalar_type(param) is not ScalarType.INT for param in params):
+        return None
+    if not isinstance(callee.body, c_ast.Compound):
+        return None
+    items = callee.body.block_items or []
+    callee_calls = _collect_named_function_calls(callee.body)
+    if callee_name in callee_calls:
+        return None
+    partner_names = {name for name in callee_calls if name in context.functions}
+    if len(partner_names) != 1:
+        return None
+    partner_name = next(iter(partner_names))
+    partner = context.functions.get(partner_name)
+    if partner is None or partner.decl.name is None or _function_return_type_name(partner.decl) != "int":
+        return None
+    partner_params = _function_params(partner.decl)
+    if not partner_params or any(_decl_scalar_type(param) is not ScalarType.INT for param in partner_params):
+        return None
+    if not isinstance(partner.body, c_ast.Compound):
+        return None
+    partner_items = partner.body.block_items or []
+    partner_calls = _collect_named_function_calls(partner.body)
+    if partner_name in partner_calls:
+        return None
+    if callee_name not in partner_calls:
+        return None
+    if {name for name in callee_calls if name in context.functions} != {partner_name}:
+        return None
+    if {name for name in partner_calls if name in context.functions} != {callee_name}:
+        return None
+    if not _is_supported_mutual_tail_recursive_items(items, callee_name, partner_name):
+        return None
+    if not _is_supported_mutual_tail_recursive_items(partner_items, partner_name, callee_name):
+        return None
+    return partner, partner_items
+
+
 def _is_supported_tail_recursive_items(items: list[c_ast.Node], function_name: str) -> bool:
     return all(_is_supported_tail_recursive_item(item, function_name) for item in items)
 
@@ -2034,6 +2681,37 @@ def _is_supported_direct_recursive_items(items: list[c_ast.Node], function_name:
     return all(_is_supported_direct_recursive_item(item, function_name) for item in items)
 
 
+def _is_supported_mutual_tail_recursive_items(
+    items: list[c_ast.Node],
+    function_name: str,
+    partner_name: str,
+) -> bool:
+    return all(_is_supported_mutual_tail_recursive_item(item, function_name, partner_name) for item in items)
+
+
+def _is_supported_mutual_tail_recursive_item(
+    node: c_ast.Node,
+    function_name: str,
+    partner_name: str,
+) -> bool:
+    pair = frozenset({function_name, partner_name})
+    if isinstance(node, c_ast.Compound):
+        return all(_is_supported_mutual_tail_recursive_item(item, function_name, partner_name) for item in (node.block_items or []))
+    if isinstance(node, c_ast.If):
+        return _is_supported_mutual_tail_recursive_item(node.iftrue, function_name, partner_name) and (
+            node.iffalse is None or _is_supported_mutual_tail_recursive_item(node.iffalse, function_name, partner_name)
+        )
+    if isinstance(node, c_ast.Return):
+        if (
+            isinstance(node.expr, c_ast.FuncCall)
+            and isinstance(node.expr.name, c_ast.ID)
+            and node.expr.name.name == partner_name
+        ):
+            return True
+        return not _contains_named_function_call(node.expr, pair)
+    return not _contains_named_function_call(node, pair)
+
+
 def _is_supported_direct_recursive_item(node: c_ast.Node, function_name: str) -> bool:
     if isinstance(node, c_ast.Compound):
         return all(_is_supported_direct_recursive_item(item, function_name) for item in (node.block_items or []))
@@ -2047,6 +2725,8 @@ def _is_supported_direct_recursive_item(node: c_ast.Node, function_name: str) ->
             return True
         return not _contains_recursive_self_call(node.expr, function_name)
     if isinstance(node, (c_ast.Decl, c_ast.Assignment)):
+        return not _contains_recursive_self_call(node, function_name)
+    if isinstance(node, (c_ast.While, c_ast.For, c_ast.DoWhile)):
         return not _contains_recursive_self_call(node, function_name)
     return False
 
@@ -2085,7 +2765,7 @@ def _lower_helper_decl_item(
     active_name: str,
     decl_role: VariableRole,
 ) -> tuple:
-    if _is_struct_pointer_decl(item) or _is_supported_scalar_pointer_decl(item):
+    if _is_struct_pointer_decl(item) or _is_supported_pointer_decl(item):
         context.declare_pointer(item.name, item)
         if item.init is not None:
             context.assign_pointer(item.name, _resolve_address_of_target(item.init, context), item)
@@ -2099,6 +2779,20 @@ def _lower_helper_decl_item(
             active_name=active_name,
             coord=_coord_str(item),
         )
+    if _is_struct_array_decl(item):
+        _declare_struct_array(item, context, decl_role)
+        return ()
+    _validate_vla_decl_shape(item)
+    if _is_supported_vla_decl(item):
+        lowered_vla = _lower_vla_decl_item(item, context)
+        decl_end = next(index for index, stmt in enumerate(lowered_vla) if isinstance(stmt, ArrayDecl)) + 1
+        if decl_end == len(lowered_vla):
+            return tuple(lowered_vla)
+        return tuple(lowered_vla[:decl_end]) + _guard_helper_statements(
+            lowered_vla[decl_end:],
+            active_name=active_name,
+            coord=_coord_str(item),
+        )
     if _is_supported_scalar_array_decl(item):
         if item.init is None:
             _declare_array(item, context, decl_role)
@@ -2108,7 +2802,7 @@ def _lower_helper_decl_item(
             active_name=active_name,
             coord=_coord_str(item),
         )
-    scalar_type = _validate_scalar_decl(item)
+    scalar_type = _validate_scalar_decl(item, context._type_aliases)
     internal_name = context.declare(item.name, decl_role, item, scalar_type=scalar_type)
     if item.init is None:
         return ()
@@ -2202,6 +2896,79 @@ def _lower_array_decl_with_initializer(decl: c_ast.Decl, context: _LoweringConte
     return _lower_init_list_assignments(target_names, decl.init, context, kind="array initializer")
 
 
+def _lower_vla_decl_item(decl: c_ast.Decl, context: _LoweringContext) -> list:
+    assert isinstance(decl.type, c_ast.ArrayDecl)
+    coord = _coord_str(decl)
+    scalar_type = _array_decl_scalar_type(decl)
+    size_name = context.allocate_temp(f"__rcc_vla_{decl.name}_size", decl)
+    size_value = _lower_expr_with_effects(decl.type.dim, context)
+    array_decl = _declare_vla(decl, context, size_name=size_name)
+    statements = list(size_value.prefix_statements)
+    statements.append(Assign(target=size_name, value=size_value.expr, mode=AssignMode.SET, coord=coord))
+    statements.extend(size_value.suffix_statements)
+    statements.append(array_decl)
+    if decl.init is None:
+        return statements
+    init_exprs = _normalize_open_init_list(decl.init, kind="variable-length array initializer")
+    statements.append(
+        Require(
+            condition=Compare(op=">=", left=Var(size_name), right=IntConst(len(init_exprs))),
+            message="variable-length array initializer requires runtime size >= initializer length",
+            coord=coord,
+        )
+    )
+    statements.extend(_lower_vla_zero_fill(array_decl.name, size_name, scalar_type, context, decl))
+    statements.extend(_lower_vla_initializer_assignments(array_decl.name, init_exprs, context))
+    return statements
+
+
+def _lower_vla_zero_fill(
+    array_name: str,
+    size_name: str,
+    scalar_type: ScalarType,
+    context: _LoweringContext,
+    node: c_ast.Node,
+) -> list:
+    index_name = context.allocate_temp("__rcc_vla_init_index", node)
+    zero_value: Expr = FloatConst(0.0) if scalar_type is ScalarType.FLOAT else IntConst(0)
+    coord = _coord_str(node)
+    return [
+        Assign(target=index_name, value=IntConst(0), mode=AssignMode.SET, coord=coord),
+        While(
+            condition=Compare(op="<", left=Var(index_name), right=Var(size_name)),
+            body=Block(
+                (
+                    ArrayAssign(array_name=array_name, index=Var(index_name), value=zero_value, mode=AssignMode.SET, coord=coord),
+                    Assign(target=index_name, value=IntConst(1), mode=AssignMode.UPDATE_ADD, coord=coord),
+                )
+            ),
+            coord=coord,
+        ),
+    ]
+
+
+def _lower_vla_initializer_assignments(
+    array_name: str,
+    init_exprs: tuple[c_ast.Node, ...],
+    context: _LoweringContext,
+) -> list:
+    statements: list = []
+    for index, expr_node in enumerate(init_exprs):
+        lowered_expr = _lower_expr_with_effects(expr_node, context)
+        statements.extend(lowered_expr.prefix_statements)
+        statements.append(
+            ArrayAssign(
+                array_name=array_name,
+                index=IntConst(index),
+                value=lowered_expr.expr,
+                mode=AssignMode.SET,
+                coord=_coord_str(expr_node),
+            )
+        )
+        statements.extend(lowered_expr.suffix_statements)
+    return statements
+
+
 def _lower_init_list_assignments(
     target_names: tuple[str, ...],
     init: c_ast.Node,
@@ -2234,10 +3001,14 @@ def _evaluate_init_list_values(
     return tuple(_evaluate_const_expr(_lower_expr(expr_node, context), expr_node, const_env=const_env) for expr_node in exprs)
 
 
-def _normalize_init_list(init: c_ast.Node, target_count: int, *, kind: str) -> tuple[c_ast.Node, ...]:
+def _normalize_open_init_list(init: c_ast.Node, *, kind: str) -> tuple[c_ast.Node, ...]:
     if not isinstance(init, c_ast.InitList):
         _raise_unsupported(init, f"{kind} must use a brace initializer")
-    exprs = _flatten_init_list(init)
+    return tuple(_flatten_init_list(init))
+
+
+def _normalize_init_list(init: c_ast.Node, target_count: int, *, kind: str) -> tuple[c_ast.Node, ...]:
+    exprs = list(_normalize_open_init_list(init, kind=kind))
     if len(exprs) > target_count:
         _raise_validation(init, f"{kind} has too many elements")
     while len(exprs) < target_count:
@@ -2264,16 +3035,18 @@ def _array_decl_size(decl: c_ast.Decl) -> int:
     return total
 
 
-def _contains_direct_loop_exit(node: c_ast.Node) -> bool:
+def _contains_direct_loop_exit(node: c_ast.Node, outer_goto_labels: frozenset[str] = frozenset()) -> bool:
     if isinstance(node, (c_ast.While, c_ast.For, c_ast.DoWhile)):
         return False
     if isinstance(node, (c_ast.Break, c_ast.Continue)):
         return True
+    if isinstance(node, c_ast.Goto) and node.name in outer_goto_labels:
+        return True
     if isinstance(node, c_ast.Compound):
-        return any(_contains_direct_loop_exit(item) for item in (node.block_items or []))
+        return any(_contains_direct_loop_exit(item, outer_goto_labels) for item in (node.block_items or []))
     if isinstance(node, c_ast.If):
-        return _contains_direct_loop_exit(node.iftrue) or (
-            node.iffalse is not None and _contains_direct_loop_exit(node.iffalse)
+        return _contains_direct_loop_exit(node.iftrue, outer_goto_labels) or (
+            node.iffalse is not None and _contains_direct_loop_exit(node.iffalse, outer_goto_labels)
         )
     return False
 
@@ -2399,6 +3172,22 @@ def _lower_loop_control_statements(
                 coord=_coord_str(node),
             ),
         )
+    if isinstance(node, c_ast.Goto) and node.name in context.goto_flags:
+        flag_name = context.goto_flags[node.name]
+        return (
+            If(
+                condition=Compare(op="!=", left=Var(active_name), right=IntConst(0)),
+                then_block=Block(
+                    (
+                        Assign(target=flag_name, value=IntConst(1), mode=AssignMode.SET, coord=_coord_str(node)),
+                        Assign(target=active_name, value=IntConst(0), mode=AssignMode.SET, coord=_coord_str(node)),
+                        Assign(target=break_name, value=IntConst(1), mode=AssignMode.SET, coord=_coord_str(node)),
+                    )
+                ),
+                else_block=Block(()),
+                coord=_coord_str(node),
+            ),
+        )
     if isinstance(node, c_ast.Decl):
         return _lower_helper_decl_item(node, context, active_name=active_name, decl_role=VariableRole.BLOCK_LOCAL)
     lowered = _lower_stmt(node, context=context)
@@ -2441,6 +3230,71 @@ def _lower_single_eval_condition(node: c_ast.Node, context: _LoweringContext) ->
         expr=_normalize_condition_expr(lowered.expr),
         effect_target=lowered.effect_target,
     )
+
+
+def _lower_switch(node: c_ast.Switch, context: _LoweringContext):
+    """Lower switch/case to chained if-else."""
+    lowered_cond = _lower_expr_with_effects(node.cond, context)
+    expr_var = context.allocate_temp("__rcc_switch_expr", node.cond)
+    setup: list[Stmt] = list(lowered_cond.prefix_statements)
+    setup.append(Assign(target=expr_var, value=lowered_cond.expr,
+                        mode=AssignMode.SET, coord=_coord_str(node.cond)))
+    setup.extend(lowered_cond.suffix_statements)
+
+    # Collect all items from the compound statement
+    items = node.stmt.block_items if isinstance(node.stmt, c_ast.Compound) else [node.stmt]
+    if items is None:
+        items = []
+
+    # Find case/default entries
+    case_entries: list[tuple[int, c_ast.Node]] = [
+        (i, it) for i, it in enumerate(items)
+        if isinstance(it, (c_ast.Case, c_ast.Default))
+    ]
+
+    def collect_body(start_idx: int) -> list[c_ast.Node]:
+        """Collect statements from start_idx until break (fallthrough)."""
+        body: list[c_ast.Node] = []
+        for j in range(start_idx, len(items)):
+            stmts = items[j].stmts if isinstance(items[j], (c_ast.Case, c_ast.Default)) else [items[j]]
+            for s in (stmts or []):
+                if isinstance(s, c_ast.Break):
+                    return body
+                body.append(s)
+        return body
+
+    # Build if-else chain from bottom up
+    chain: Stmt = Block(())
+    for idx, case_node in reversed(case_entries):
+        body_stmts = collect_body(idx)
+        then_block = Block(tuple(
+            _lower_stmt(s, context=context) for s in body_stmts
+        ))
+        if isinstance(case_node, c_ast.Default):
+            chain = then_block
+        else:
+            val = _evaluate_const_expr(
+                _lower_expr(case_node.expr, context), case_node.expr,
+                const_env=_global_const_env(context))
+            else_block = chain if isinstance(chain, Block) else Block((chain,))
+            chain = If(
+                condition=Compare(op="==", left=Var(expr_var), right=IntConst(int(val))),
+                then_block=then_block,
+                else_block=else_block,
+                coord=_coord_str(case_node),
+            )
+
+    return Block(tuple(setup) + (chain,))
+
+
+def _lower_sizeof(node: c_ast.UnaryOp) -> Expr:
+    """Lower sizeof(type) to an IntConst."""
+    if (isinstance(node.expr, c_ast.Typename)
+            and isinstance(node.expr.type, c_ast.TypeDecl)
+            and isinstance(node.expr.type.type, c_ast.IdentifierType)
+            and node.expr.type.type.names in (["int"], ["unsigned", "int"], ["float"])):
+        return IntConst(4)
+    _raise_unsupported(node, "sizeof is only supported for int, unsigned int, and float")
 
 
 def _lower_condition_with_short_circuit(node: c_ast.Node, context: _LoweringContext) -> _LoweredCondition:
@@ -2504,13 +3358,39 @@ def _lower_condition_with_short_circuit(node: c_ast.Node, context: _LoweringCont
     return _LoweredCondition(setup_statements=lowered.prefix_statements, expr=lowered.expr)
 
 
+def _lower_array_read_expr(node: c_ast.ArrayRef, context: _LoweringContext) -> Expr:
+    info = _classify_array_ref(node, context)
+    if info.kind == "vla":
+        array_name, index_node = _resolve_vla_array_ref(node, context)
+        return ArrayRead(array_name=array_name, index=_lower_expr(index_node, context))
+    if info.kind == "static":
+        return Var(_resolve_array_ref_name(node, context))
+    _raise_unsupported(node, "dynamic array indices are only supported in effect-aware lowering")
+
+
+def _lower_array_read_expr_with_effects(node: c_ast.ArrayRef, context: _LoweringContext) -> _LoweredExpr:
+    info = _classify_array_ref(node, context)
+    if info.kind == "vla":
+        array_name, index_node = _resolve_vla_array_ref(node, context)
+        lowered_index = _lower_expr_with_effects(index_node, context)
+        return _LoweredExpr(
+            prefix_statements=lowered_index.prefix_statements,
+            expr=ArrayRead(array_name=array_name, index=lowered_index.expr),
+            suffix_statements=lowered_index.suffix_statements,
+            effect_target=lowered_index.effect_target,
+        )
+    if info.kind == "dynamic":
+        return _lower_dynamic_array_ref_expr(node, context)
+    return _LoweredExpr((), Var(_resolve_array_ref_name(node, context)))
+
+
 def _lower_expr(node: c_ast.Node, context: _LoweringContext) -> Expr:
     if isinstance(node, c_ast.ID):
+        if node.name in context._const_values:
+            return IntConst(context._const_values[node.name])
         return Var(context.resolve(node.name, node))
     if isinstance(node, c_ast.ArrayRef):
-        if not _is_constant_array_index(node):
-            _raise_unsupported(node, "dynamic array indices are only supported in effect-aware lowering")
-        return Var(_resolve_array_ref_name(node, context))
+        return _lower_array_read_expr(node, context)
     if isinstance(node, c_ast.StructRef):
         return Var(_resolve_struct_ref_name(node, context))
     if isinstance(node, c_ast.UnaryOp) and node.op == "*":
@@ -2519,12 +3399,19 @@ def _lower_expr(node: c_ast.Node, context: _LoweringContext) -> Expr:
         return Var(_resolve_deref_target(node, context))
     if isinstance(node, c_ast.Constant) and node.type == "int":
         return IntConst(int(node.value, 0))
-    if isinstance(node, c_ast.Constant) and node.type == "unsigned int":
-        return IntConst(_parse_unsigned_int_constant(node))
     if isinstance(node, c_ast.Constant) and node.type.startswith("unsigned "):
-        _raise_unsupported(node, f"unsupported unsigned integer constant: {node.value}")
+        return IntConst(_parse_unsigned_constant(node))
     if isinstance(node, c_ast.Constant) and node.type == "double":
         return FloatConst(float(node.value))
+    if (
+        isinstance(node, c_ast.BinaryOp)
+        and node.op == "-"
+        and isinstance(node.left, c_ast.ID)
+        and isinstance(node.right, c_ast.ID)
+        and context.is_pointer(node.left.name)
+        and context.is_pointer(node.right.name)
+    ):
+        return _lower_pointer_subtraction(node, context)
     if isinstance(node, c_ast.BinaryOp) and node.op in _ARITH_BINOPS:
         return BinOp(
             op=node.op,
@@ -2571,17 +3458,26 @@ def _lower_expr(node: c_ast.Node, context: _LoweringContext) -> Expr:
     if isinstance(node, c_ast.Cast):
         if _is_numeric_cast_type(node.to_type):
             return _lower_expr(node.expr, context)
-        _raise_unsupported(node, "only casts to int, unsigned int, and float are supported")
+        _raise_unsupported(
+            node,
+            "only casts to int, unsigned int, unsigned char, unsigned short, unsigned long, float, double, char, short, and long are supported",
+        )
+    if isinstance(node, c_ast.UnaryOp) and node.op == "sizeof":
+        return _lower_sizeof(node)
+    if isinstance(node, c_ast.CompoundLiteral):
+        if node.init and node.init.exprs and len(node.init.exprs) == 1:
+            return _lower_expr(node.init.exprs[0], context)
+        _raise_unsupported(node, "only single-value compound literals are supported in simple expressions")
     _raise_unsupported(node, f"unsupported expression node: {type(node).__name__}")
 
 
 def _lower_expr_with_effects(node: c_ast.Node, context: _LoweringContext) -> _LoweredExpr:
     if isinstance(node, c_ast.ID):
+        if node.name in context._const_values:
+            return _LoweredExpr((), IntConst(context._const_values[node.name]))
         return _LoweredExpr((), Var(context.resolve(node.name, node)))
     if isinstance(node, c_ast.ArrayRef):
-        if not _is_constant_array_index(node):
-            return _lower_dynamic_array_ref_expr(node, context)
-        return _LoweredExpr((), Var(_resolve_array_ref_name(node, context)))
+        return _lower_array_read_expr_with_effects(node, context)
     if isinstance(node, c_ast.StructRef):
         return _LoweredExpr((), Var(_resolve_struct_ref_name(node, context)))
     if isinstance(node, c_ast.UnaryOp) and node.op == "*":
@@ -2590,10 +3486,8 @@ def _lower_expr_with_effects(node: c_ast.Node, context: _LoweringContext) -> _Lo
         return _LoweredExpr((), Var(_resolve_deref_target(node, context)))
     if isinstance(node, c_ast.Constant) and node.type == "int":
         return _LoweredExpr((), IntConst(int(node.value, 0)))
-    if isinstance(node, c_ast.Constant) and node.type == "unsigned int":
-        return _LoweredExpr((), IntConst(_parse_unsigned_int_constant(node)))
     if isinstance(node, c_ast.Constant) and node.type.startswith("unsigned "):
-        _raise_unsupported(node, f"unsupported unsigned integer constant: {node.value}")
+        return _LoweredExpr((), IntConst(_parse_unsigned_constant(node)))
     if isinstance(node, c_ast.Constant) and node.type == "double":
         return _LoweredExpr((), FloatConst(float(node.value)))
     if isinstance(node, c_ast.UnaryOp) and node.op == "-":
@@ -2626,6 +3520,15 @@ def _lower_expr_with_effects(node: c_ast.Node, context: _LoweringContext) -> _Lo
         return _lower_prefix_update_expr(node, context)
     if isinstance(node, c_ast.UnaryOp) and node.op in {"p++", "p--"}:
         return _lower_postfix_update_expr(node, context)
+    if (
+        isinstance(node, c_ast.BinaryOp)
+        and node.op == "-"
+        and isinstance(node.left, c_ast.ID)
+        and isinstance(node.right, c_ast.ID)
+        and context.is_pointer(node.left.name)
+        and context.is_pointer(node.right.name)
+    ):
+        return _LoweredExpr((), _lower_pointer_subtraction(node, context))
     if isinstance(node, c_ast.BinaryOp) and node.op in _ARITH_BINOPS:
         return _combine_unsequenced_binary(node, context, node.op)
     if isinstance(node, c_ast.BinaryOp) and node.op in {"==", "!=", "<", "<=", ">", ">="}:
@@ -2739,7 +3642,16 @@ def _lower_expr_with_effects(node: c_ast.Node, context: _LoweringContext) -> _Lo
     if isinstance(node, c_ast.Cast):
         if _is_numeric_cast_type(node.to_type):
             return _lower_expr_with_effects(node.expr, context)
-        _raise_unsupported(node, "only casts to int, unsigned int, and float are supported")
+        _raise_unsupported(
+            node,
+            "only casts to int, unsigned int, unsigned char, unsigned short, unsigned long, float, double, char, short, and long are supported",
+        )
+    if isinstance(node, c_ast.UnaryOp) and node.op == "sizeof":
+        return _LoweredExpr((), _lower_sizeof(node))
+    if isinstance(node, c_ast.CompoundLiteral):
+        if node.init and node.init.exprs and len(node.init.exprs) == 1:
+            return _lower_expr_with_effects(node.init.exprs[0], context)
+        _raise_unsupported(node, "only single-value compound literals are supported")
     _raise_unsupported(node, f"unsupported expression node: {type(node).__name__}")
 
 
@@ -2850,13 +3762,7 @@ def _lower_dynamic_flat_index(
         # 1D array — single index
         return _lower_expr_with_effects(index_nodes[0], context)
     # Multi-dimensional: flat = i0*stride0 + i1*stride1 + ... + i(n-1)
-    # Compute strides: stride[k] = dims[k+1] * dims[k+2] * ... * dims[n-1]
-    strides: list[int] = []
-    s = 1
-    for d in reversed(dims):
-        strides.append(s)
-        s *= d
-    strides.reverse()
+    strides = _row_major_strides(dims)
     # Build flat index expression
     lowered_parts: list[_LoweredExpr] = [_lower_expr_with_effects(idx, context) for idx in index_nodes]
     prefix: list[Stmt] = []
@@ -2914,11 +3820,13 @@ def _lower_dynamic_array_ref_expr(node: c_ast.ArrayRef, context: _LoweringContex
     )
 
 
-def _lower_dynamic_array_assignment(node: c_ast.Assignment, context: _LoweringContext) -> Block:
-    assert isinstance(node.lvalue, c_ast.ArrayRef)
-    names = _array_ref_names(node.lvalue, context)
-    lowered_index = _lower_dynamic_flat_index(node.lvalue, context)
-    lowered_rhs = _lower_expr_with_effects(node.rvalue, context)
+def _stage_indexed_assignment_operands(
+    *,
+    node: c_ast.Assignment,
+    lowered_index: _LoweredExpr,
+    lowered_rhs: _LoweredExpr,
+    context: _LoweringContext,
+) -> tuple[str, str, list]:
     if lowered_index.effect_target is not None and lowered_rhs.effect_target is not None:
         _raise_unsupported(node, "only one side-effecting subexpression is supported in this expression context")
     if lowered_index.effect_target is not None and _contains_var(lowered_rhs.expr, lowered_index.effect_target):
@@ -2926,15 +3834,34 @@ def _lower_dynamic_array_assignment(node: c_ast.Assignment, context: _LoweringCo
             node,
             "side-effecting expressions are only supported when the updated variable is not read elsewhere in the same expression",
         )
-    if lowered_rhs.effect_target in names:
-        _raise_unsupported(node.rvalue, "expression must not update the assignment target in this prototype")
-    index_name = context.allocate_temp("__rcc_expr_tmp", node.lvalue.subscript)
+    if lowered_rhs.effect_target is not None and _contains_var(lowered_index.expr, lowered_rhs.effect_target):
+        _raise_unsupported(
+            node,
+            "side-effecting expressions are only supported when the updated variable is not read elsewhere in the same expression",
+        )
+    index_name = context.allocate_temp("__rcc_expr_tmp", node.lvalue)
     rhs_name = context.allocate_temp("__rcc_expr_tmp", node.rvalue)
     statements: list = list(lowered_index.prefix_statements)
-    statements.append(Assign(target=index_name, value=lowered_index.expr, mode=AssignMode.SET, coord=_coord_str(node.lvalue.subscript)))
+    statements.append(Assign(target=index_name, value=lowered_index.expr, mode=AssignMode.SET, coord=_coord_str(node.lvalue)))
     statements.extend(lowered_index.suffix_statements)
     statements.extend(lowered_rhs.prefix_statements)
     statements.append(Assign(target=rhs_name, value=lowered_rhs.expr, mode=AssignMode.SET, coord=_coord_str(node.rvalue)))
+    return index_name, rhs_name, statements
+
+
+def _lower_dynamic_array_assignment(node: c_ast.Assignment, context: _LoweringContext) -> Block:
+    assert isinstance(node.lvalue, c_ast.ArrayRef)
+    names = _array_ref_names(node.lvalue, context)
+    lowered_index = _lower_dynamic_flat_index(node.lvalue, context)
+    lowered_rhs = _lower_expr_with_effects(node.rvalue, context)
+    if lowered_rhs.effect_target in names:
+        _raise_unsupported(node.rvalue, "expression must not update the assignment target in this prototype")
+    index_name, rhs_name, statements = _stage_indexed_assignment_operands(
+        node=node,
+        lowered_index=lowered_index,
+        lowered_rhs=lowered_rhs,
+        context=context,
+    )
     for index, target_name in enumerate(names):
         assignment = _classify_assignment(
             target_name,
@@ -2953,6 +3880,30 @@ def _lower_dynamic_array_assignment(node: c_ast.Assignment, context: _LoweringCo
                 coord=_coord_str(node),
             )
         )
+    statements.extend(lowered_rhs.suffix_statements)
+    return Block(tuple(statements))
+
+
+def _lower_vla_assignment(node: c_ast.Assignment, context: _LoweringContext) -> Block:
+    assert isinstance(node.lvalue, c_ast.ArrayRef)
+    internal_name, index_node = _resolve_vla_array_ref(node.lvalue, context)
+    lowered_index = _lower_expr_with_effects(index_node, context)
+    lowered_rhs = _lower_expr_with_effects(node.rvalue, context)
+    index_name, rhs_name, statements = _stage_indexed_assignment_operands(
+        node=node,
+        lowered_index=lowered_index,
+        lowered_rhs=lowered_rhs,
+        context=context,
+    )
+    statements.append(
+        ArrayAssign(
+            array_name=internal_name,
+            index=Var(index_name),
+            value=_assignment_result_expr(node.op, ArrayRead(internal_name, Var(index_name)), Var(rhs_name), node),
+            mode=AssignMode.SET,
+            coord=_coord_str(node),
+        )
+    )
     statements.extend(lowered_rhs.suffix_statements)
     return Block(tuple(statements))
 
@@ -2984,29 +3935,30 @@ def _lower_assignment_effect(
     )
 
 
-def _assignment_result_expr(op: str, target_name: str, rhs: Expr, node: c_ast.Node | None) -> Expr:
+def _assignment_result_expr(op: str, target_name: str | Expr, rhs: Expr, node: c_ast.Node | None) -> Expr:
+    target_expr = Var(target_name) if isinstance(target_name, str) else target_name
     if op == "=":
         return rhs
     if op == "+=":
-        return BinOp("+", Var(target_name), rhs)
+        return BinOp("+", target_expr, rhs)
     if op == "-=":
-        return BinOp("-", Var(target_name), rhs)
+        return BinOp("-", target_expr, rhs)
     if op == "*=":
-        return BinOp("*", Var(target_name), rhs)
+        return BinOp("*", target_expr, rhs)
     if op == "/=":
-        return BinOp("/", Var(target_name), rhs)
+        return BinOp("/", target_expr, rhs)
     if op == "%=":
-        return BinOp("%", Var(target_name), rhs)
+        return BinOp("%", target_expr, rhs)
     if op == "&=":
-        return BinOp("&", Var(target_name), rhs)
+        return BinOp("&", target_expr, rhs)
     if op == "|=":
-        return BinOp("|", Var(target_name), rhs)
+        return BinOp("|", target_expr, rhs)
     if op == "<<=":
-        return BinOp("<<", Var(target_name), rhs)
+        return BinOp("<<", target_expr, rhs)
     if op == ">>=":
-        return BinOp(">>", Var(target_name), rhs)
+        return BinOp(">>", target_expr, rhs)
     if op == "^=":
-        return BinOp("^", Var(target_name), rhs)
+        return BinOp("^", target_expr, rhs)
     _raise_unsupported(node, f"assignment operator {op!r} is not supported")
 
 
@@ -3081,6 +4033,8 @@ def _contains_var(expr: Expr, name: str) -> bool:
         return False
     if isinstance(expr, FloatConst):
         return False
+    if isinstance(expr, ArrayRead):
+        return _contains_var(expr.index, name)
     if isinstance(expr, UnaryOp):
         return _contains_var(expr.operand, name)
     if isinstance(expr, TernaryOp):
@@ -3179,20 +4133,42 @@ def _evaluate_const_expr(expr: Expr, node: c_ast.Node | None, *, const_env: dict
     raise AssertionError(f"unexpected expression type: {type(expr).__name__}")
 
 
-def _validate_scalar_decl(decl: c_ast.Decl) -> ScalarType:
+def _validate_scalar_decl(decl: c_ast.Decl, type_aliases: dict[str, list[str]] | None = None) -> ScalarType:
     if not (
         isinstance(decl.type, c_ast.TypeDecl)
         and isinstance(decl.type.type, c_ast.IdentifierType)
     ):
-        _raise_unsupported(decl, "only int and unsigned int variable declarations are supported")
+        _raise_unsupported(
+            decl,
+            "only int, unsigned int, unsigned char, unsigned short, unsigned long, float, double, char, short, and long variable declarations are supported",
+        )
     names = decl.type.type.names
+    if type_aliases and len(names) == 1 and names[0] in type_aliases:
+        names = type_aliases[names[0]]
     if names == ["int"]:
         return ScalarType.INT
     if names == ["unsigned", "int"]:
         return ScalarType.UNSIGNED_INT
+    if names == ["unsigned", "char"]:
+        return ScalarType.UNSIGNED_CHAR
+    if names == ["unsigned", "short"] or names == ["unsigned", "short", "int"]:
+        return ScalarType.UNSIGNED_SHORT
+    if names == ["unsigned", "long"] or names == ["unsigned", "long", "int"]:
+        return ScalarType.UNSIGNED_LONG
     if names == ["float"]:
         return ScalarType.FLOAT
-    _raise_unsupported(decl, "only int, unsigned int, and float variable declarations are supported")
+    if names == ["double"]:
+        return ScalarType.DOUBLE
+    if names == ["char"]:
+        return ScalarType.CHAR
+    if names == ["short"] or names == ["short", "int"]:
+        return ScalarType.SHORT
+    if names == ["long"] or names == ["long", "int"]:
+        return ScalarType.LONG
+    _raise_unsupported(
+        decl,
+        "only int, unsigned int, unsigned char, unsigned short, unsigned long, float, double, char, short, and long variable declarations are supported",
+    )
 
 
 def _validate_plain_int_decl(decl: c_ast.Decl) -> None:
@@ -3214,15 +4190,27 @@ def _array_decl_scalar_type(decl: c_ast.Decl) -> ScalarType:
     while isinstance(inner, c_ast.ArrayDecl):
         inner = inner.type
     if not (isinstance(inner, c_ast.TypeDecl) and isinstance(inner.type, c_ast.IdentifierType)):
-        _raise_unsupported(decl, "only int, unsigned int, and float array declarations are supported")
+        _raise_unsupported(
+            decl,
+            "only int, unsigned int, unsigned char, unsigned short, unsigned long, and float array declarations are supported",
+        )
     names = inner.type.names
     if names == ["int"]:
         return ScalarType.INT
     if names == ["unsigned", "int"]:
         return ScalarType.UNSIGNED_INT
+    if names == ["unsigned", "char"]:
+        return ScalarType.UNSIGNED_CHAR
+    if names == ["unsigned", "short"] or names == ["unsigned", "short", "int"]:
+        return ScalarType.UNSIGNED_SHORT
+    if names == ["unsigned", "long"] or names == ["unsigned", "long", "int"]:
+        return ScalarType.UNSIGNED_LONG
     if names == ["float"]:
         return ScalarType.FLOAT
-    _raise_unsupported(decl, "only int, unsigned int, and float array declarations are supported")
+    _raise_unsupported(
+        decl,
+        "only int, unsigned int, unsigned char, unsigned short, unsigned long, and float array declarations are supported",
+    )
 
 
 def _is_supported_scalar_array_decl(decl: c_ast.Decl) -> bool:
@@ -3234,8 +4222,104 @@ def _is_supported_scalar_array_decl(decl: c_ast.Decl) -> bool:
     return (
         isinstance(inner, c_ast.TypeDecl)
         and isinstance(inner.type, c_ast.IdentifierType)
-        and inner.type.names in (["int"], ["unsigned", "int"], ["float"])
+        and inner.type.names in (
+            ["int"],
+            ["unsigned", "int"],
+            ["unsigned", "char"],
+            ["unsigned", "short"],
+            ["unsigned", "short", "int"],
+            ["unsigned", "long"],
+            ["unsigned", "long", "int"],
+            ["float"],
+        )
     )
+
+
+def _is_supported_vla_decl(decl: c_ast.Decl) -> bool:
+    return (
+        isinstance(decl.type, c_ast.ArrayDecl)
+        and not isinstance(decl.type.dim, c_ast.Constant)
+        and not isinstance(decl.type.type, c_ast.ArrayDecl)
+        and _array_decl_scalar_type(decl) in {
+            ScalarType.INT,
+            ScalarType.UNSIGNED_INT,
+            ScalarType.UNSIGNED_CHAR,
+            ScalarType.UNSIGNED_SHORT,
+            ScalarType.UNSIGNED_LONG,
+            ScalarType.FLOAT,
+        }
+    )
+
+
+def _is_vla_decl(decl: c_ast.Decl) -> bool:
+    inner = decl.type
+    saw_dynamic_dim = False
+    while isinstance(inner, c_ast.ArrayDecl):
+        if not isinstance(inner.dim, c_ast.Constant):
+            saw_dynamic_dim = True
+        inner = inner.type
+    return saw_dynamic_dim
+
+
+def _validate_vla_decl_shape(decl: c_ast.Decl) -> None:
+    if _is_vla_decl(decl) and not _is_supported_vla_decl(decl):
+        _raise_unsupported(decl, "variable-length arrays are only supported for 1-dimensional declarations")
+
+
+def _declare_vla(
+    decl: c_ast.Decl,
+    context: _LoweringContext,
+    *,
+    size_name: str,
+) -> ArrayDecl:
+    assert isinstance(decl.type, c_ast.ArrayDecl)
+    name = context.declare_vla(decl.name, decl)
+    return ArrayDecl(name=name, size=Var(size_name), scalar_type=_array_decl_scalar_type(decl), coord=_coord_str(decl))
+
+
+def _is_struct_array_decl(decl: c_ast.Decl) -> bool:
+    """Check if decl is an array of struct, e.g. struct Pair a[3]."""
+    if not isinstance(decl.type, c_ast.ArrayDecl):
+        return False
+    inner = decl.type
+    while isinstance(inner, c_ast.ArrayDecl):
+        inner = inner.type
+    return (
+        isinstance(inner, c_ast.TypeDecl)
+        and isinstance(inner.type, c_ast.Struct)
+        and inner.type.name is not None
+    )
+
+
+def _struct_array_struct_name(decl: c_ast.Decl) -> str:
+    """Extract the struct type name from an array-of-struct declaration."""
+    inner = decl.type
+    while isinstance(inner, c_ast.ArrayDecl):
+        inner = inner.type
+    assert isinstance(inner, c_ast.TypeDecl) and isinstance(inner.type, c_ast.Struct)
+    return inner.type.name
+
+
+def _declare_struct_array(
+    decl: c_ast.Decl, context: _LoweringContext, role: VariableRole
+) -> None:
+    """Declare an array of structs by creating per-element struct variables."""
+    dims = _extract_array_dimensions(decl)
+    total_size = 1
+    for d in dims:
+        total_size *= d
+    struct_name = _struct_array_struct_name(decl)
+    # Register element names in array scope for ArrayRef resolution
+    element_names: list[str] = []
+    for i in range(total_size):
+        elem_name = f"{decl.name}__{i}"
+        element_names.append(elem_name)
+        context.declare_struct(elem_name, struct_name, role, decl)
+    # Also register as an array so a[i] resolves to the element name
+    array_scope = context.array_scopes[-1]
+    array_scope[decl.name] = tuple(element_names)
+    if len(dims) > 1:
+        context.array_dimensions[decl.name] = dims
 
 
 def _is_struct_definition_decl(decl: c_ast.Decl) -> bool:
@@ -3256,15 +4340,36 @@ def _pointer_decl_scalar_type(decl: c_ast.Decl) -> ScalarType:
         and isinstance(decl.type.type, c_ast.TypeDecl)
         and isinstance(decl.type.type.type, c_ast.IdentifierType)
     ):
-        _raise_unsupported(decl, "only int, unsigned int, and float pointer declarations are supported")
+        _raise_unsupported(
+            decl,
+            "only int, unsigned int, unsigned char, unsigned short, unsigned long, and float pointer declarations are supported",
+        )
     names = decl.type.type.type.names
     if names == ["int"]:
         return ScalarType.INT
     if names == ["unsigned", "int"]:
         return ScalarType.UNSIGNED_INT
+    if names == ["unsigned", "char"]:
+        return ScalarType.UNSIGNED_CHAR
+    if names == ["unsigned", "short"] or names == ["unsigned", "short", "int"]:
+        return ScalarType.UNSIGNED_SHORT
+    if names == ["unsigned", "long"] or names == ["unsigned", "long", "int"]:
+        return ScalarType.UNSIGNED_LONG
     if names == ["float"]:
         return ScalarType.FLOAT
-    _raise_unsupported(decl, "only int, unsigned int, and float pointer declarations are supported")
+    _raise_unsupported(
+        decl,
+        "only int, unsigned int, unsigned char, unsigned short, unsigned long, and float pointer declarations are supported",
+    )
+
+
+def _pointer_base_type_names(decl: c_ast.Decl) -> list[str] | None:
+    inner = decl.type
+    while isinstance(inner, c_ast.PtrDecl):
+        inner = inner.type
+    if isinstance(inner, c_ast.TypeDecl) and isinstance(inner.type, c_ast.IdentifierType):
+        return inner.type.names
+    return None
 
 
 def _is_supported_scalar_pointer_decl(decl: c_ast.Decl) -> bool:
@@ -3272,15 +4377,51 @@ def _is_supported_scalar_pointer_decl(decl: c_ast.Decl) -> bool:
         isinstance(decl.type, c_ast.PtrDecl)
         and isinstance(decl.type.type, c_ast.TypeDecl)
         and isinstance(decl.type.type.type, c_ast.IdentifierType)
-        and decl.type.type.type.names in (["int"], ["unsigned", "int"], ["float"])
+        and decl.type.type.type.names in (
+            ["int"],
+            ["unsigned", "int"],
+            ["unsigned", "char"],
+            ["unsigned", "short"],
+            ["unsigned", "short", "int"],
+            ["unsigned", "long"],
+            ["unsigned", "long", "int"],
+            ["float"],
+        )
     )
+
+
+def _is_supported_pointer_to_pointer_decl(decl: c_ast.Decl) -> bool:
+    return (
+        isinstance(decl.type, c_ast.PtrDecl)
+        and isinstance(decl.type.type, c_ast.PtrDecl)
+        and _pointer_base_type_names(decl) == ["int"]
+    )
+
+
+def _is_supported_pointer_decl(decl: c_ast.Decl) -> bool:
+    return _is_supported_scalar_pointer_decl(decl) or _is_supported_pointer_to_pointer_decl(decl)
 
 
 def _is_numeric_cast_type(typename: c_ast.Typename) -> bool:
     return (
         isinstance(typename.type, c_ast.TypeDecl)
         and isinstance(typename.type.type, c_ast.IdentifierType)
-        and typename.type.type.names in (["int"], ["unsigned", "int"], ["float"])
+        and typename.type.type.names in (
+            ["int"],
+            ["unsigned", "int"],
+            ["unsigned", "char"],
+            ["unsigned", "short"],
+            ["unsigned", "short", "int"],
+            ["unsigned", "long"],
+            ["unsigned", "long", "int"],
+            ["float"],
+            ["double"],
+            ["char"],
+            ["short"],
+            ["short", "int"],
+            ["long"],
+            ["long", "int"],
+        )
     )
 
 
@@ -3366,6 +4507,27 @@ def _unwrap_array_ref(node: c_ast.ArrayRef) -> tuple[str, list[c_ast.Node]]:
     return current.name, indices
 
 
+def _classify_array_ref(node: c_ast.ArrayRef, context: _LoweringContext) -> _ArrayRefInfo:
+    source_name, indices = _unwrap_array_ref(node)
+    if context.is_vla(source_name):
+        return _ArrayRefInfo(kind="vla", source_name=source_name, indices=tuple(indices))
+    if _is_constant_array_index(node):
+        return _ArrayRefInfo(kind="static", source_name=source_name, indices=tuple(indices))
+    return _ArrayRefInfo(kind="dynamic", source_name=source_name, indices=tuple(indices))
+
+
+def _resolve_vla_array_ref(
+    node: c_ast.ArrayRef,
+    context: _LoweringContext,
+) -> tuple[str, c_ast.Node]:
+    info = _classify_array_ref(node, context)
+    if info.kind != "vla":
+        raise AssertionError(f"expected VLA array ref, got {info.kind}")
+    if len(info.indices) != 1:
+        _raise_unsupported(node, "variable-length arrays are only supported for 1-dimensional declarations")
+    return context.resolve_vla(info.source_name, node), info.indices[0]
+
+
 def _resolve_array_ref_name(node: c_ast.ArrayRef, context: _LoweringContext) -> str:
     array_name, indices = _unwrap_array_ref(node)
     for idx in indices:
@@ -3390,6 +4552,17 @@ def _is_constant_array_index(node: c_ast.ArrayRef) -> bool:
     return True
 
 
+def _row_major_strides(dims: tuple[int, ...]) -> list[int]:
+    """Compute row-major strides for a multi-dimensional array."""
+    strides: list[int] = []
+    s = 1
+    for d in reversed(dims):
+        strides.append(s)
+        s *= d
+    strides.reverse()
+    return strides
+
+
 def _compute_flat_index(
     array_name: str,
     indices: list[int],
@@ -3399,18 +4572,13 @@ def _compute_flat_index(
     """Convert multi-dimensional indices to a flat (row-major) index."""
     dims = context.array_dimensions.get(array_name)
     if dims is None:
-        # 1D array — single index
         if len(indices) != 1:
             _raise_unsupported(node, f"array {array_name} is 1-dimensional but got {len(indices)} indices")
         return indices[0]
     if len(indices) != len(dims):
         _raise_unsupported(node, f"array {array_name} has {len(dims)} dimensions but got {len(indices)} indices")
-    flat = 0
-    stride = 1
-    for i in range(len(dims) - 1, -1, -1):
-        flat += indices[i] * stride
-        stride *= dims[i]
-    return flat
+    strides = _row_major_strides(dims)
+    return sum(idx * stride for idx, stride in zip(indices, strides))
 
 
 def _resolve_struct_base_name(node: c_ast.Node, context: _LoweringContext) -> str:
@@ -3423,6 +4591,11 @@ def _resolve_struct_base_name(node: c_ast.Node, context: _LoweringContext) -> st
         if resolved.startswith("__struct__:"):
             return resolved.removeprefix("__struct__:")
         _raise_unsupported(node, f"field '{node.field.name}' is not a struct type (cannot chain field access)")
+    if isinstance(node, c_ast.ArrayRef):
+        # a[i].field — resolve array element name, which is a struct var
+        if _is_constant_array_index(node):
+            return _resolve_array_ref_name(node, context)
+        _raise_unsupported(node, "dynamic array index in struct array access is only supported in effect-aware lowering")
     if (
         isinstance(node, c_ast.UnaryOp)
         and node.op == "*"
@@ -3432,7 +4605,7 @@ def _resolve_struct_base_name(node: c_ast.Node, context: _LoweringContext) -> st
         if isinstance(target, str) and target.startswith("__struct__:"):
             return target.removeprefix("__struct__:")
         _raise_validation(node, f"pointer does not reference a struct object: {node.expr.name}")
-    _raise_unsupported(node, "struct field access must use a named variable, nested struct, or (*pointer)")
+    _raise_unsupported(node, "struct field access must use a named variable, nested struct, array element, or (*pointer)")
 
 
 def _resolve_struct_ref_name(node: c_ast.StructRef, context: _LoweringContext) -> str:
@@ -3474,8 +4647,14 @@ def _try_resolve_dynamic_address_of(
 
 def _resolve_address_of_target(node: c_ast.Node, context: _LoweringContext) -> str:
     if isinstance(node, c_ast.UnaryOp) and node.op == "&":
+        if isinstance(node.expr, c_ast.ID) and context.is_pointer(node.expr.name):
+            return f"{_POINTER_REF_PREFIX}{node.expr.name}"
         if isinstance(node.expr, c_ast.ID) and context.is_struct_var(node.expr.name):
             return f"__struct__:{node.expr.name}"
+        if isinstance(node.expr, c_ast.ArrayRef):
+            info = _classify_array_ref(node.expr, context)
+            if info.kind == "vla":
+                _raise_unsupported(node, "taking the address of variable-length array elements is not supported")
         target_name = _resolve_lvalue_name(node.expr, context)
         if target_name is None:
             _raise_unsupported(node, "address-of target must be a supported lvalue")
@@ -3486,6 +4665,13 @@ def _resolve_address_of_target(node: c_ast.Node, context: _LoweringContext) -> s
 def _resolve_deref_target(node: c_ast.UnaryOp, context: _LoweringContext) -> str:
     if isinstance(node.expr, c_ast.ID):
         target = context.resolve_pointer(node.expr.name, node)
+        if target.startswith(_POINTER_REF_PREFIX):
+            _raise_unsupported(node, "pointer-to-pointer dereference is only supported as **p or in pointer assignment")
+    elif isinstance(node.expr, c_ast.UnaryOp) and node.expr.op == "*":
+        slot_name = _resolve_pointer_slot(node.expr, context)
+        if slot_name is None:
+            _raise_unsupported(node, "pointer dereference must target a named pointer or supported **pointer form")
+        target = context.resolve_pointer(slot_name, node)
     elif (
         isinstance(node.expr, c_ast.BinaryOp)
         and node.expr.op in {"+", "-"}
@@ -3494,8 +4680,8 @@ def _resolve_deref_target(node: c_ast.UnaryOp, context: _LoweringContext) -> str
         right = node.expr.right
         if isinstance(right, c_ast.Constant) and right.type == "int":
             offset = int(right.value, 0)
-        elif isinstance(right, c_ast.ID) and right.name in context._const_values:
-            offset = context._const_values[right.name]
+        elif isinstance(right, c_ast.ID) and right.name in (context._const_values | context._tracked_values):
+            offset = (context._const_values | context._tracked_values)[right.name]
         else:
             _raise_unsupported(node, "pointer dereference must target a named pointer or (pointer +/- constant)")
         if node.expr.op == "-":
@@ -3508,10 +4694,26 @@ def _resolve_deref_target(node: c_ast.UnaryOp, context: _LoweringContext) -> str
     return target
 
 
+def _resolve_pointer_slot(node: c_ast.Node, context: _LoweringContext) -> str | None:
+    if isinstance(node, c_ast.ID) and context.is_pointer(node.name):
+        return node.name
+    if isinstance(node, c_ast.UnaryOp) and node.op == "*":
+        inner_slot = _resolve_pointer_slot(node.expr, context)
+        if inner_slot is None:
+            return None
+        binding = context.resolve_pointer_binding(inner_slot, node)
+        if isinstance(binding, str) and binding.startswith(_POINTER_REF_PREFIX):
+            return binding.removeprefix(_POINTER_REF_PREFIX)
+    return None
+
+
 def _resolve_lvalue_name(node: c_ast.Node, context: _LoweringContext) -> str | None:
     if isinstance(node, c_ast.ID):
         return context.resolve(node.name, node)
     if isinstance(node, c_ast.ArrayRef):
+        info = _classify_array_ref(node, context)
+        if info.kind == "vla":
+            return None
         return _resolve_array_ref_name(node, context)
     if isinstance(node, c_ast.StructRef):
         return _resolve_struct_ref_name(node, context)
@@ -3520,9 +4722,11 @@ def _resolve_lvalue_name(node: c_ast.Node, context: _LoweringContext) -> str | N
     return None
 
 
-def _parse_unsigned_int_constant(node: c_ast.Constant) -> int:
+def _parse_unsigned_constant(node: c_ast.Constant) -> int:
+    if node.type not in {"unsigned int", "unsigned long int"}:
+        _raise_unsupported(node, f"unsupported unsigned integer constant: {node.value}")
     value = node.value
-    trimmed = value.rstrip("uU")
+    trimmed = value.rstrip("uUlL")
     if trimmed == value:
         _raise_unsupported(node, f"unsupported unsigned integer constant: {value}")
     try:

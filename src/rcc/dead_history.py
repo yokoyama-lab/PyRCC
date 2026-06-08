@@ -15,6 +15,7 @@ from .ir import (
     IntConst,
     Program,
     Stmt,
+    TernaryOp,
     UnaryOp,
     Var,
     VariableRole,
@@ -51,7 +52,7 @@ def analyze_dead_history(
 
     # Pattern A & C via forward scan with site counter
     counter = [0]
-    _scan_block_ac(program.body, sites, eliminated, restore_values,
+    _scan_block_ac(program.body, eliminated, restore_values,
                    initial_values, safe_for_first_write, counter)
 
     # Pattern B: constant conditions
@@ -68,20 +69,21 @@ def _collect_reads(expr: Expr) -> set[str]:
     """Collect all variable names read by an expression."""
     if isinstance(expr, Var):
         return {expr.name}
-    if isinstance(expr, IntConst):
+    if isinstance(expr, (IntConst, FloatConst)):
         return set()
-    reads: set[str] = set()
-    for attr_name in ("left", "right", "operand", "condition",
-                      "then_expr", "else_expr", "value"):
-        child = getattr(expr, attr_name, None)
-        if child is not None and isinstance(child, Expr):
-            reads |= _collect_reads(child)
-    return reads
+    if isinstance(expr, UnaryOp):
+        return _collect_reads(expr.operand)
+    if isinstance(expr, (BinOp, Compare)):
+        return _collect_reads(expr.left) | _collect_reads(expr.right)
+    if isinstance(expr, TernaryOp):
+        return (_collect_reads(expr.condition)
+                | _collect_reads(expr.then_expr)
+                | _collect_reads(expr.else_expr))
+    return set()
 
 
 def _scan_block_ac(
     block: Block,
-    sites: list[HistorySite],
     eliminated: dict[int, str],
     restore_values: dict[int, int | float],
     initial_values: dict[str, int | float],
@@ -93,14 +95,13 @@ def _scan_block_ac(
     never_read: set[str] = set(initial_values.keys())
 
     for stmt in block.statements:
-        _scan_stmt_ac(stmt, sites, eliminated, restore_values,
+        _scan_stmt_ac(stmt, eliminated, restore_values,
                       initial_values, safe_for_first_write, counter,
                       last_save, never_read)
 
 
 def _scan_stmt_ac(
     stmt: Stmt,
-    sites: list[HistorySite],
     eliminated: dict[int, str],
     restore_values: dict[int, int | float],
     initial_values: dict[str, int | float],
@@ -149,7 +150,7 @@ def _scan_stmt_ac(
 
     if isinstance(stmt, Block):
         for sub in stmt.statements:
-            _scan_stmt_ac(sub, sites, eliminated, restore_values,
+            _scan_stmt_ac(sub, eliminated, restore_values,
                           initial_values, safe_for_first_write, counter,
                           last_save, never_read)
         return
@@ -170,7 +171,7 @@ def _scan_stmt_ac(
         then_last_save: dict[str, int] = {}
         then_never_read = set(saved_never_read)
         for sub in stmt.then_block.statements:
-            _scan_stmt_ac(sub, sites, eliminated, restore_values,
+            _scan_stmt_ac(sub, eliminated, restore_values,
                           initial_values, safe_for_first_write, counter,
                           then_last_save, then_never_read)
 
@@ -178,7 +179,7 @@ def _scan_stmt_ac(
         else_last_save: dict[str, int] = {}
         else_never_read = set(saved_never_read)
         for sub in stmt.else_block.statements:
-            _scan_stmt_ac(sub, sites, eliminated, restore_values,
+            _scan_stmt_ac(sub, eliminated, restore_values,
                           initial_values, safe_for_first_write, counter,
                           else_last_save, else_never_read)
 
@@ -201,7 +202,7 @@ def _scan_stmt_ac(
         body_never_read = set(never_read)
         body_last_save: dict[str, int] = {}
         for sub in stmt.body.statements:
-            _scan_stmt_ac(sub, sites, eliminated, restore_values,
+            _scan_stmt_ac(sub, eliminated, restore_values,
                           initial_values, safe_for_first_write, counter,
                           body_last_save, body_never_read)
 

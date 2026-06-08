@@ -92,6 +92,73 @@ def test_int_helper_call_expression_round_trip():
     assert reverse_result.history == History()
 
 
+def test_vla_initializer_runtime_guard_and_round_trip():
+    source = """
+    int step(int n) {
+        int a[n] = {1, 2};
+        int y;
+        y = a[1];
+        return y;
+    }
+    """
+    core = parse_program(source)
+    forward = build_forward_program(core)
+    reverse = build_reverse_program(core)
+
+    with pytest.raises(ValidationError, match="variable-length array initializer requires runtime size >= initializer length"):
+        execute_program(forward, initial_state={"n": 1, "y": 0})
+
+    initial_state = {"n": 3, "y": 0}
+    forward_result = execute_program(forward, initial_state=initial_state)
+    reverse_result = execute_program(
+        reverse,
+        initial_state=forward_result.state,
+        history=forward_result.history,
+    )
+
+    assert _project_state(forward_result.state, core.variables) == {"n": 3, "y": 2}
+    assert _project_state(reverse_result.state, core.variables) == initial_state
+    assert reverse_result.history == History()
+
+
+def test_tail_mutual_recursive_helper_call_expression_round_trip():
+    source = """
+    int f(int x) {
+        if (x == 0) {
+            return 0;
+        }
+        return g(x - 1);
+    }
+
+    int g(int x) {
+        if (x == 0) {
+            return 1;
+        }
+        return f(x - 1);
+    }
+
+    void step(void) {
+        int y;
+        y = f(3);
+    }
+    """
+    core = parse_program(source)
+    forward = build_forward_program(core)
+    reverse = build_reverse_program(core)
+
+    initial_state = {"y": 0}
+    forward_result = execute_program(forward, initial_state=initial_state)
+    reverse_result = execute_program(
+        reverse,
+        initial_state=forward_result.state,
+        history=forward_result.history,
+    )
+
+    assert _project_state(forward_result.state, core.variables) == {"y": 1}
+    assert _project_state(reverse_result.state, core.variables) == initial_state
+    assert reverse_result.history == History()
+
+
 def test_multi_argument_helper_call_expression_round_trip():
     source = """
     int add_then_bump(int x, int y) {
@@ -1288,6 +1355,33 @@ def test_3d_array_round_trip():
     reverse_result = execute_program(reverse, initial_state=forward_result.state, history=forward_result.history)
     assert _project_state(reverse_result.state, core.variables) == initial_state
     assert reverse_result.history == History()
+
+
+def test_array_of_struct_round_trip():
+    source = """
+    struct Pair { int x; int y; };
+
+    void step(void) {
+        struct Pair a[3];
+        int r;
+        a[0].x = 10;
+        a[0].y = 20;
+        a[1].x = 30;
+        a[1].y = 40;
+        a[2].x = 50;
+        a[2].y = 60;
+        r = a[1].x + a[2].y;
+    }
+    """
+    core = parse_program(source)
+    forward = build_forward_program(core)
+    reverse = build_reverse_program(core)
+    for trial in range(10):
+        initial_state = {name: trial * 3 - 7 for name in core.variables}
+        forward_result = execute_program(forward, initial_state=initial_state)
+        reverse_result = execute_program(reverse, initial_state=forward_result.state, history=forward_result.history)
+        assert _project_state(reverse_result.state, core.variables) == initial_state
+        assert reverse_result.history == History()
 
 
 def test_nested_struct_round_trip():

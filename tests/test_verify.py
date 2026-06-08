@@ -89,6 +89,65 @@ def test_verify_program_can_check_codegen_with_float_state():
     assert "codegen_differential: ok" in format_verification_summary(summary)
 
 
+def test_verify_codegen_with_dynamic_pointer_in_loop():
+    program = parse_program(
+        """
+        void step(void) {
+            int a[4];
+            int *p;
+            int i;
+            i = 0;
+            while (i < 4) {
+                p = &a[i];
+                *p = i;
+                i = i + 1;
+            }
+        }
+        """
+    )
+
+    summary = verify_program(program, trials=3, seed=0, init_min=0, init_max=3, check_codegen=True)
+
+    assert summary.checked_codegen is True
+
+
+def test_verify_codegen_with_goto_from_loop():
+    program = parse_program(
+        """
+        void step(void) {
+            int x; x = 5;
+            while (x > 0) {
+                if (x == 2) { goto done; }
+                x = x - 1;
+            }
+            done: x = x + 100;
+        }
+        """
+    )
+
+    summary = verify_program(program, trials=5, seed=0, check_codegen=True)
+
+    assert summary.checked_codegen is True
+
+
+def test_verify_codegen_with_double_type():
+    program = parse_program(
+        """
+        void step(void) {
+            double x;
+            double y;
+            x = 1.5;
+            y = x + 0.5;
+            y += 1.0;
+        }
+        """
+    )
+
+    summary = verify_program(program, trials=3, seed=0, init_min=0, init_max=3, check_codegen=True)
+
+    assert summary.checked_codegen is True
+
+
 def test_verify_program_generates_fractional_float_initial_state(monkeypatch):
     program = parse_program(
         """

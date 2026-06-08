@@ -633,6 +633,384 @@ def test_cli_can_run_codegen_verification_with_unsigned_input(tmp_path: Path):
     assert "program: step" in result.stdout
 
 
+def test_cli_can_run_codegen_verification_with_unsigned_long_input(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    input_path = tmp_path / "input.c"
+    input_path.write_text(
+        """
+        unsigned long g = 1UL;
+
+        unsigned long step(unsigned long x) {
+            unsigned char c;
+            unsigned short s;
+            c = 1;
+            s = 2;
+            if (x < 3UL) {
+                x += s;
+            }
+            while (c < 3) {
+                x += c;
+                c++;
+            }
+            return x + g;
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    result = subprocess.run(
+        [
+            "./.venv/bin/python",
+            "-m",
+            "rcc.cli",
+            str(input_path),
+            "--verify-codegen",
+            "--trials",
+            "4",
+            "--seed",
+            "23",
+            "--init-min",
+            "0",
+            "--init-max",
+            "3",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "== verify ==" in result.stdout
+    assert "python_round_trip: ok" in result.stdout
+    assert "codegen_differential: ok" in result.stdout
+    assert "program: step" in result.stdout
+
+
+def test_cli_can_run_codegen_verification_with_local_vla(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    input_path = tmp_path / "input.c"
+    input_path.write_text(
+        """
+        int step(int n) {
+            int a[n];
+            int i;
+            int total;
+            i = 0;
+            total = 0;
+            while (i < n) {
+                a[i] = i + 1;
+                total += a[i];
+                i++;
+            }
+            return total;
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    result = subprocess.run(
+        [
+            "./.venv/bin/python",
+            "-m",
+            "rcc.cli",
+            str(input_path),
+            "--verify-codegen",
+            "--trials",
+            "4",
+            "--seed",
+            "29",
+            "--init-min",
+            "1",
+            "--init-max",
+            "4",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "== verify ==" in result.stdout
+    assert "python_round_trip: ok" in result.stdout
+    assert "codegen_differential: ok" in result.stdout
+    assert "program: step" in result.stdout
+
+
+def test_cli_can_run_codegen_verification_with_vla_inside_called_helper(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    input_path = tmp_path / "input.c"
+    input_path.write_text(
+        """
+        int helper(int n) {
+            int a[n];
+            int i;
+            int total;
+            i = 0;
+            total = 0;
+            while (i < n) {
+                a[i] = i + 1;
+                total += a[i];
+                i++;
+            }
+            return total;
+        }
+
+        int step(int n) {
+            return helper(n);
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    result = subprocess.run(
+        [
+            "./.venv/bin/python",
+            "-m",
+            "rcc.cli",
+            str(input_path),
+            "--verify-codegen",
+            "--trials",
+            "4",
+            "--seed",
+            "31",
+            "--init-min",
+            "1",
+            "--init-max",
+            "4",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "== verify ==" in result.stdout
+    assert "python_round_trip: ok" in result.stdout
+    assert "codegen_differential: ok" in result.stdout
+    assert "program: step" in result.stdout
+
+
+def test_cli_can_run_codegen_verification_with_vla_in_for_init_decl(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    input_path = tmp_path / "input.c"
+    input_path.write_text(
+        """
+        int step(int n) {
+            int i;
+            int total;
+            total = 0;
+            for (int a[n]; total < n; total++) {
+                a[total] = total + 1;
+                i = a[total];
+            }
+            return i;
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    result = subprocess.run(
+        [
+            "./.venv/bin/python",
+            "-m",
+            "rcc.cli",
+            str(input_path),
+            "--verify-codegen",
+            "--trials",
+            "4",
+            "--seed",
+            "37",
+            "--init-min",
+            "1",
+            "--init-max",
+            "4",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "== verify ==" in result.stdout
+    assert "python_round_trip: ok" in result.stdout
+    assert "codegen_differential: ok" in result.stdout
+    assert "program: step" in result.stdout
+
+
+def test_cli_can_run_codegen_verification_with_vla_initializer(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    input_path = tmp_path / "input.c"
+    input_path.write_text(
+        """
+        int step(int n) {
+            int a[n] = {1, 2};
+            int x;
+            x = a[1];
+            return x;
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    result = subprocess.run(
+        [
+            "./.venv/bin/python",
+            "-m",
+            "rcc.cli",
+            str(input_path),
+            "--verify-codegen",
+            "--trials",
+            "4",
+            "--seed",
+            "37",
+            "--init-min",
+            "2",
+            "--init-max",
+            "4",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "== verify ==" in result.stdout
+    assert "python_round_trip: ok" in result.stdout
+    assert "codegen_differential: ok" in result.stdout
+    assert "program: step" in result.stdout
+
+
+def test_cli_can_run_codegen_verification_with_minimal_double_pointer_alias(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    input_path = tmp_path / "input.c"
+    input_path.write_text(
+        """
+        void step(void) {
+            int x;
+            int y;
+            int *p;
+            int **pp;
+            p = &x;
+            pp = &p;
+            **pp = 1;
+            y = **pp;
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    result = subprocess.run(
+        [
+            "./.venv/bin/python",
+            "-m",
+            "rcc.cli",
+            str(input_path),
+            "--verify-codegen",
+            "--trials",
+            "3",
+            "--seed",
+            "47",
+            "--init-min",
+            "0",
+            "--init-max",
+            "0",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "== verify ==" in result.stdout
+    assert "python_round_trip: ok" in result.stdout
+    assert "codegen_differential: ok" in result.stdout
+    assert "program: step" in result.stdout
+
+
+def test_cli_can_run_codegen_verification_with_minimal_backward_goto_loop_shape(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    input_path = tmp_path / "input.c"
+    input_path.write_text(
+        """
+        void step(void) {
+            int x;
+            int y;
+            x = 0;
+            y = 0;
+            loop:
+            y = y + 1;
+            if (y == 3) { goto done; }
+            goto loop;
+            done:
+            x = y;
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    result = subprocess.run(
+        [
+            "./.venv/bin/python",
+            "-m",
+            "rcc.cli",
+            str(input_path),
+            "--verify-codegen",
+            "--trials",
+            "3",
+            "--seed",
+            "53",
+            "--init-min",
+            "0",
+            "--init-max",
+            "0",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "== verify ==" in result.stdout
+    assert "python_round_trip: ok" in result.stdout
+    assert "codegen_differential: ok" in result.stdout
+    assert "program: step" in result.stdout
+
+
 def test_cli_can_run_codegen_verification_with_pointer_array_input(tmp_path: Path):
     repo_root = Path(__file__).resolve().parents[1]
     input_path = tmp_path / "input.c"
@@ -831,6 +1209,62 @@ def test_cli_can_run_codegen_verification_with_nested_recursive_helper_call(tmp_
             "0",
             "--init-max",
             "0",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "== verify ==" in result.stdout
+    assert "python_round_trip: ok" in result.stdout
+    assert "codegen_differential: ok" in result.stdout
+    assert "program: step" in result.stdout
+
+
+def test_cli_can_run_codegen_verification_with_tail_mutual_recursive_helper_call(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    input_path = tmp_path / "input.c"
+    input_path.write_text(
+        """
+        int f(int x) {
+            if (x == 0) {
+                return 0;
+            }
+            return g(x - 1);
+        }
+
+        int g(int x) {
+            if (x == 0) {
+                return 1;
+            }
+            return f(x - 1);
+        }
+
+        void step(void) {
+            int y;
+            y = f(3);
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    result = subprocess.run(
+        [
+            "./.venv/bin/python",
+            "-m",
+            "rcc.cli",
+            str(input_path),
+            "--verify-codegen",
+            "--trials",
+            "4",
+            "--seed",
+            "41",
         ],
         cwd=repo_root,
         env=env,

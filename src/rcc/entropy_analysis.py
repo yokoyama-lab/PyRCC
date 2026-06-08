@@ -7,8 +7,9 @@ from dataclasses import dataclass
 
 from .history_sites import HistorySite, enumerate_history_sites
 from .interpreter import execute_program
-from .ir import Program, ScalarType
+from .ir import Program
 from .transform import build_forward_program
+from .verify import generate_initial_state
 
 
 @dataclass(frozen=True)
@@ -50,7 +51,7 @@ def analyze_entropy(
     site_values: dict[int, list[int | float]] = {s.site_id: [] for s in sites}
 
     for _ in range(trials):
-        initial_state = _generate_initial_state(program, rng, init_min, init_max)
+        initial_state = generate_initial_state(program, rng, init_min, init_max)
         result = execute_program(forward, initial_state=initial_state)
 
         # Map history entries back to sites
@@ -133,9 +134,8 @@ def _shannon_entropy(values: list[int | float]) -> float:
     total = len(values)
     entropy = 0.0
     for count in counts.values():
-        if count > 0:
-            p = count / total
-            entropy -= p * math.log2(p)
+        p = count / total
+        entropy -= p * math.log2(p)
     return entropy
 
 
@@ -148,16 +148,3 @@ def _actual_bits(site: HistorySite) -> float:
     return 32.0
 
 
-def _generate_initial_state(
-    program: Program,
-    rng: random.Random,
-    init_min: int,
-    init_max: int,
-) -> dict[str, int | float]:
-    initial_state: dict[str, int | float] = {}
-    for decl in program.user_variable_decls:
-        if decl.scalar_type is ScalarType.FLOAT:
-            initial_state[decl.name] = round(rng.uniform(init_min, init_max), 3)
-        else:
-            initial_state[decl.name] = rng.randint(init_min, init_max)
-    return initial_state

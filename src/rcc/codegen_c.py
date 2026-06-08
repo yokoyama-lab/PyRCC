@@ -4,6 +4,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .ir import (
+    ArrayAssign,
+    ArrayDecl,
+    ArrayRead,
     Assign,
     AssignMode,
     BinOp,
@@ -20,7 +23,10 @@ from .ir import (
     Program,
     PushBranch,
     PushLoopCount,
+    Require,
+    RestoreArrayValue,
     RestoreValue,
+    SaveArrayValue,
     SaveValue,
     TernaryOp,
     UnaryOp,
@@ -107,6 +113,8 @@ def emit_c_source(program: Program, *, header_name: str = "generated.h", history
     hist_type_name = _hist_type_name(program.name) if use_static else "RCCHistory"
 
     includes = ['#include "generated.h"' if header_name == "generated.h" else f'#include "{header_name}"']
+    if _contains_require(forward.body) or _contains_require(reverse.body):
+        includes.insert(0, "#include <stdlib.h>")
     if _contains_stdio(forward.body) or _contains_stdio(reverse.body):
         includes.insert(0, "#include <stdio.h>")
 
@@ -245,8 +253,22 @@ def _emit_scalar_type(scalar_type: ScalarType) -> str:
         return "int"
     if scalar_type is ScalarType.UNSIGNED_INT:
         return "unsigned int"
+    if scalar_type is ScalarType.UNSIGNED_CHAR:
+        return "unsigned char"
+    if scalar_type is ScalarType.UNSIGNED_SHORT:
+        return "unsigned short"
+    if scalar_type is ScalarType.UNSIGNED_LONG:
+        return "unsigned long"
     if scalar_type is ScalarType.FLOAT:
         return "float"
+    if scalar_type is ScalarType.DOUBLE:
+        return "double"
+    if scalar_type is ScalarType.CHAR:
+        return "char"
+    if scalar_type is ScalarType.SHORT:
+        return "short"
+    if scalar_type is ScalarType.LONG:
+        return "long"
     raise AssertionError(f"unexpected scalar type: {scalar_type}")
 
 
@@ -299,6 +321,24 @@ def _contains_stdio(block: Block) -> bool:
     return False
 
 
+def _contains_require(block: Block) -> bool:
+    for stmt in block.statements:
+        if isinstance(stmt, Block):
+            if _contains_require(stmt):
+                return True
+            continue
+        if isinstance(stmt, Require):
+            return True
+        if isinstance(stmt, If) or isinstance(stmt, IfFromLog):
+            if _contains_require(stmt.then_block) or _contains_require(stmt.else_block):
+                return True
+            continue
+        if isinstance(stmt, While) or isinstance(stmt, WhileFromLog):
+            if _contains_require(stmt.body):
+                return True
+    return False
+
+
 def _emit_stmt(stmt, indent: int, *, static_mode: bool = False) -> list[str]:
     pad = "    " * indent
     if isinstance(stmt, Block):
@@ -307,29 +347,46 @@ def _emit_stmt(stmt, indent: int, *, static_mode: bool = False) -> list[str]:
         lines.append(f"{pad}}}")
         return lines
     if isinstance(stmt, Assign):
-        expr = _emit_expr(stmt.value)
-        if stmt.mode is AssignMode.SET:
-            return [f"{pad}st->{stmt.target} = {expr};"]
-        if stmt.mode is AssignMode.UPDATE_ADD:
-            return [f"{pad}st->{stmt.target} += {expr};"]
-        if stmt.mode is AssignMode.UPDATE_SUB:
-            return [f"{pad}st->{stmt.target} -= {expr};"]
-        if stmt.mode is AssignMode.UPDATE_XOR:
-            return [f"{pad}st->{stmt.target} ^= {expr};"]
+        return [_emit_assignment_stmt(f"st->{stmt.target}", stmt.value,
+                                      stmt.mode, pad)]
+    if isinstance(stmt, ArrayDecl):
+        return [f"{pad}{_emit_scalar_type(stmt.scalar_type)} {stmt.name}[{_emit_expr(stmt.size)}];"]
+    if isinstance(stmt, ArrayAssign):
+        return [_emit_assignment_stmt(
+            f"{stmt.array_name}[{_emit_expr(stmt.index)}]",
+            stmt.value,
+            stmt.mode,
+            pad,
+        )]
     if isinstance(stmt, SaveValue):
-        if static_mode:
-            return [f"{pad}hist->value_buf[hist->value_idx++] = (double)st->{stmt.target};"]
-        return [f"{pad}rcc_push_value(hist, st->{stmt.target});"]
+        return [_emit_value_push(f"st->{stmt.target}", pad, static_mode)]
+    if isinstance(stmt, SaveArrayValue):
+        return [_emit_value_push(
+            f"{stmt.array_name}[{_emit_expr(stmt.index)}]",
+            pad,
+            static_mode,
+        )]
     if isinstance(stmt, PrintInt):
         return [f'{pad}printf("%d\\n", {_emit_expr(stmt.value)});']
     if isinstance(stmt, PutChar):
         return [f"{pad}putchar({_emit_expr(stmt.value)});"]
     if isinstance(stmt, PutsString):
         return [f"{pad}puts({stmt.value});"]
+    if isinstance(stmt, Require):
+        return [
+            f"{pad}if (!{_emit_expr(stmt.condition)}) {{",
+            f'{pad}    /* {stmt.message} */',
+            f"{pad}    abort();",
+            f"{pad}}}",
+        ]
     if isinstance(stmt, RestoreValue):
-        if static_mode:
-            return [f"{pad}st->{stmt.target} = hist->value_buf[--hist->value_idx];"]
-        return [f"{pad}st->{stmt.target} = rcc_pop_value(hist);"]
+        return [_emit_value_pop(f"st->{stmt.target}", pad, static_mode)]
+    if isinstance(stmt, RestoreArrayValue):
+        return [_emit_value_pop(
+            f"{stmt.array_name}[{_emit_expr(stmt.index)}]",
+            pad,
+            static_mode,
+        )]
     if isinstance(stmt, PushBranch):
         if static_mode:
             if stmt.taken:
@@ -389,6 +446,8 @@ def _emit_stmt(stmt, indent: int, *, static_mode: bool = False) -> list[str]:
 def _emit_expr(expr: Expr) -> str:
     if isinstance(expr, Var):
         return f"st->{expr.name}"
+    if isinstance(expr, ArrayRead):
+        return f"{expr.array_name}[{_emit_expr(expr.index)}]"
     if isinstance(expr, IntConst):
         return str(expr.value)
     if isinstance(expr, FloatConst):
@@ -402,6 +461,34 @@ def _emit_expr(expr: Expr) -> str:
     if isinstance(expr, BinOp):
         return f"({_emit_expr(expr.left)} {expr.op} {_emit_expr(expr.right)})"
     raise AssertionError(f"unexpected expression type: {type(expr).__name__}")
+
+
+def _emit_assignment_stmt(target: str, value: Expr, mode: AssignMode, pad: str) -> str:
+    return f"{pad}{target} {_emit_assign_op(mode)} {_emit_expr(value)};"
+
+
+def _emit_assign_op(mode: AssignMode) -> str:
+    if mode is AssignMode.SET:
+        return "="
+    if mode is AssignMode.UPDATE_ADD:
+        return "+="
+    if mode is AssignMode.UPDATE_SUB:
+        return "-="
+    if mode is AssignMode.UPDATE_XOR:
+        return "^="
+    raise AssertionError(f"unexpected assignment mode: {mode}")
+
+
+def _emit_value_push(source: str, pad: str, static_mode: bool) -> str:
+    if static_mode:
+        return f"{pad}hist->value_buf[hist->value_idx++] = (double){source};"
+    return f"{pad}rcc_push_value(hist, {source});"
+
+
+def _emit_value_pop(target: str, pad: str, static_mode: bool) -> str:
+    if static_mode:
+        return f"{pad}{target} = hist->value_buf[--hist->value_idx];"
+    return f"{pad}{target} = rcc_pop_value(hist);"
 
 
 def _emit_function_signature(return_type: str, name: str, parameters: list[str]) -> str:

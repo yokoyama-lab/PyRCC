@@ -35,11 +35,11 @@ A minimal subset for research purposes:
 
 The full prototype additionally supports:
 
-- **Types**: `int`, `unsigned int`, `float` scalars; fixed-size arrays (1D and multi-dimensional); `struct` with nested struct fields
-- **Pointers**: scalar, array-element, and struct-field aliasing; constant and non-literal-constant offsets; dynamic `p = &a[i]`
-- **Control flow**: `for`, `do-while`, `break`, `continue`, same-block forward `goto`, cross-block `goto` from `if` bodies
+- **Types**: `int`, `unsigned int`, `unsigned char`, `unsigned short`, `unsigned long`, `float`, `double`, `char`, `short`, `long` scalars; fixed-size arrays (1D and multi-dimensional); 1D local scalar VLA with runtime length guards; `struct` with nested struct fields and arrays of struct
+- **Pointers**: scalar, array-element, and struct-field aliasing; constant and non-literal-constant offsets; dynamic `p = &a[i]`; minimal `int **` aliasing (`pp = &p`, `**pp`); `->` / `(*p).field`
+- **Control flow**: `for`, `do-while`, `break`, `continue`, same-block forward `goto`, cross-block `goto` from `if` bodies, minimal same-block backward `goto` loops
 - **Operators**: compound assignments, `++/--`, ternary `?:`, comma, assignment expressions, short-circuit `&&`/`||`
-- **Functions**: void/returning helpers, early return, direct self tail recursion, additive self recursion
+- **Functions**: void/returning helpers, early return, direct self tail recursion, additive self recursion, minimal two-helper tail mutual recursion, loops inside recursive helpers
 - **I/O**: `print_int()`, `putchar()`, `puts()`
 - **Optimizations**: dead history elimination (consecutive writes, constant conditions, first-write), Shannon entropy analysis
 
